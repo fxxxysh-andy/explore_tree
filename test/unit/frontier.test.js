@@ -17,6 +17,23 @@ test('空图给出 seed 建议', () => {
     assert.equal(result.suggestions[0].type, 'seed');
 });
 
+
+test('未决 claim 多且 linkage 低时 gate 先补链，不直接推 verify', () => {
+    const graph = state();
+    const goal = addNode(graph, { kind: 'goal', title: '目标', status: 'active' }, { now: NOW });
+    const topic = addNode(graph, { parentId: goal.id, kind: 'topic', title: '主题', status: 'active' }, { now: NOW });
+    for (let index = 0; index < 7; index += 1) {
+        addNode(graph, { parentId: topic.id, kind: 'hypothesis', title: '无证据假设 ' + index }, { now: NOW });
+    }
+
+    const result = computeFrontier(graph, { sessionId: null, limit: 5, now: NOW });
+    const types = result.suggestions.map((item) => item.type);
+    assert.equal(result.shape.gate.code, 'linkage');
+    assert.equal(types[0], 'triage', '首条必须是补链');
+    assert.ok(types.includes('attach'), `应包含 attach：${types.join(',')}`);
+    assert.ok(!types.includes('verify'), 'gate 期间不再直接推 verify');
+});
+
 test('研究图同时给出验证类与换路径/收敛类建议', () => {
     const graph = state();
     const goal = addNode(graph, { kind: 'goal', title: '目标', status: 'active' }, { now: NOW });
@@ -32,6 +49,18 @@ test('研究图同时给出验证类与换路径/收敛类建议', () => {
     assert.ok(result.avoid.some((item) => item.nodeId === 'n5'));
     const text = renderFrontier(result);
     assert.match(text, /建议（/);
+});
+
+test('避免项没有 nodeId 时渲染不出现 null', () => {
+    const text = renderFrontier({
+        focus: null,
+        suggestions: [],
+        avoid: [{ nodeId: null, reason: '先补链' }],
+        notes: [],
+        plan: null,
+    });
+    assert.match(text, /避免：/);
+    assert.ok(!/\bnull\b/.test(text));
 });
 
 test('全部 done 且有结论时给出 stop', () => {
@@ -142,4 +171,32 @@ test('P2：supports 边上的证据让假设不再进入 verify，contradicts �
     const revive = result.suggestions.find((item) => item.type === 'revive');
     assert.ok(revive, '死路仍有 revive 建议');
     assert.match(revive.reason, /否定了假设/);
+});
+
+
+test('建议排序：本会话的假设优先，旧的未验证假设不再霸占窗口', () => {
+    const graph = state();
+    const goal = addNode(graph, { kind: 'goal', title: '目标', status: 'active' }, { now: NOW });
+    const oldIds = [];
+    for (let index = 0; index < 4; index += 1) {
+        const node = addNode(graph, {
+            parentId: goal.id,
+            kind: 'hypothesis',
+            title: `旧会话假设 ${index}`,
+            sessionId: 'old-session',
+        }, { now: `2026-01-0${index + 1}T00:00:00.000Z` });
+        oldIds.push(node.id);
+    }
+    const fresh = addNode(graph, {
+        parentId: goal.id,
+        kind: 'hypothesis',
+        title: '本会话新假设',
+        sessionId: 's1',
+    }, { now: '2026-11-01T00:00:00.000Z' });
+
+    const result = computeFrontier(graph, { sessionId: 's1', limit: 3 });
+    const verify = result.suggestions.filter((item) => item.type === 'verify');
+    assert.ok(verify.length > 0);
+    assert.equal(verify[0].nodeId, fresh.id, '本会话假设应排第一');
+    assert.ok(!verify.some((item) => item.nodeId === oldIds[0]), '最旧的假设应被挤出窗口');
 });

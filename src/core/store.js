@@ -219,6 +219,37 @@ export class WorkspaceGraphStore extends EventEmitter {
     }
 
     /**
+     * 批量应用操作：只取一次文件锁、只吸收一次外部进度，减少大规模迁移的锁开销。
+     * 单条失败会立即抛出；之前的操作已写入 journal，调用方可按备份恢复。
+     *
+     * @param {object[]} ops
+     * @param {{replay?: boolean}} [options]
+     * @returns {Promise<number>} 成功应用条数
+     */
+    async applyMany(ops, options = {}) {
+        await this.open();
+        return this.#enqueue(async () => {
+            const result = await this.#withLock(async () => {
+                await this.#refreshFromDisk();
+                const entries = [];
+                try {
+                    for (const op of ops) {
+                        const entry = { ...op, at: op.at ?? this.now() };
+                        this.#applyOp(entry, options);
+                        entries.push(entry);
+                    }
+                } finally {
+                    // 中途失败时也要把已应用的操作落日志，避免内存态与磁盘分叉。
+                    if (options.replay !== true && entries.length > 0) await this.#appendJournalBatch(entries);
+                }
+                if (options.replay !== true) this.#scheduleFlush();
+                return entries.length;
+            });
+            return result;
+        });
+    }
+
+    /**
      * 应用一条操作（内存 + 追加日志）。这是 store 唯一的结构写入口。
      *
      * @param {object} op 见下方 switch
@@ -270,6 +301,7 @@ export class WorkspaceGraphStore extends EventEmitter {
                     now: op.at,
                     expectedRevision: op.expectedRevision,
                     actor: op.actor,
+                    preserveUpdatedAt: op.preserveUpdatedAt === true,
                 });
                 break;
             case 'handoff':
@@ -297,6 +329,7 @@ export class WorkspaceGraphStore extends EventEmitter {
                     now: op.at,
                     expectedRevision: op.expectedRevision,
                     actor: op.actor,
+                    preserveUpdatedAt: op.preserveUpdatedAt === true,
                 });
                 break;
             case 'link':
@@ -562,10 +595,16 @@ export class WorkspaceGraphStore extends EventEmitter {
     }
 
     async #appendJournal(op) {
-        const entry = { ...op, at: op.at ?? this.now() };
-        const line = `${JSON.stringify(entry)}\n`;
+        await this.#appendJournalBatch([op]);
+    }
+
+    /** 批量追加日志：一次打开/追加，避免大规模迁移逐条 append 的 I/O 开销。 */
+    async #appendJournalBatch(entries) {
+        if (entries.length === 0) return;
+        const normalized = entries.map((entry) => ({ ...entry, at: entry.at ?? this.now() }));
+        const text = `${normalized.map((entry) => JSON.stringify(entry)).join('\n')}\n`;
         await this.#ensureJournalNewline();
-        await fsp.appendFile(this.journalFile, line, 'utf8');
+        await fsp.appendFile(this.journalFile, text, 'utf8');
         this.journalBytes = await fileSize(this.journalFile);
         this.appliedJournalBytes = this.journalBytes;
     }

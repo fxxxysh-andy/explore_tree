@@ -11,18 +11,25 @@
  * @module core/frontier
  */
 import { childrenOf, edgesOf, graphStats, pathToRoot, rootNodes, subtreeIds } from './graph.js';
+import { computePlan } from './policy.js';
+import { workspaceShape } from './shape.js';
 import { RESEARCH_KINDS, isTrueDeadEnd } from './status.js';
 
 const TYPE_ORDER = Object.freeze({
-    stop: 0,
-    verify: 1,
-    resolve: 2,
-    consolidate: 3,
-    branch: 4,
-    deepen: 5,
-    revive: 6,
-    seed: 7,
+    triage: 0,
+    attach: 1,
+    stop: 2,
+    verify: 3,
+    resolve: 4,
+    consolidate: 5,
+    branch: 6,
+    deepen: 7,
+    revive: 8,
+    seed: 9,
 });
+
+/** 低于这个未决 claim 数时仍是小图，不启用「先补链」gate，保留 verify 直推。 */
+const GATE_MIN_OPEN_CLAIMS = 6;
 
 const MAX_BRANCH_SUGGESTIONS = 2;
 const MAX_REVIVE_SUGGESTIONS = 1;
@@ -31,7 +38,8 @@ const MAX_REVIVE_SUGGESTIONS = 1;
  * 计算建议。
  *
  * @param {object} state graph state
- * @param {{sessionId?: string|null, focusId?: string|null, limit?: number}} [options]
+ * @param {{sessionId?: string|null, focusId?: string|null, limit?: number,
+ *          now?: string|number, staleMs?: number}} [options]
  */
 export function computeFrontier(state, options = {}) {
     const limit = Number.isInteger(options.limit) && options.limit > 0 ? Math.min(options.limit, 8) : 5;
@@ -43,6 +51,11 @@ export function computeFrontier(state, options = {}) {
     const notes = [];
     const suggestions = [];
     const avoid = [];
+    const shape = workspaceShape(state, {
+        now: options.now ?? new Date().toISOString(),
+        staleMs: options.staleMs,
+    });
+    const gateActive = shape.gate !== null && shape.totals.openClaims >= GATE_MIN_OPEN_CLAIMS;
 
     if (stats.nodes === 0) {
         return {
@@ -59,6 +72,7 @@ export function computeFrontier(state, options = {}) {
             avoid,
             notes: ['空图：任何研究都应该先写下来目标和第一组假设，后续自动提取才有挂载点。'],
             stats,
+            plan: null,
             generatedAt: new Date().toISOString(),
         };
     }
@@ -69,10 +83,11 @@ export function computeFrontier(state, options = {}) {
         && (node.status === 'open' || node.status === 'active'));
     const allNodes = [...state.nodes.values()];
     const hypotheses = allNodes.filter((node) => node.kind === 'hypothesis');
-    const unverified = hypotheses.filter((node) => !hasEvidence(state, node.id));
+    // 建议窗口很小（默认 3+1），旧会话的假设/死路不能因为写入最早而长期霸占。
+    const unverified = rankUnverified(hypotheses.filter((node) => !hasEvidence(state, node.id)), options.sessionId);
     const conflicted = hypotheses.filter((node) => hasContradiction(state, node.id));
     // avoid/revive 只列真研究死路：工具失败、已合并、自动收敛单独折叠，避免把 106 个坑全倒给模型。
-    const deadEnds = allNodes.filter((node) => isTrueDeadEnd(node));
+    const deadEnds = rankByActivity(allNodes.filter((node) => isTrueDeadEnd(node)), options.sessionId);
     const conclusions = allNodes.filter((node) => node.kind === 'conclusion');
     const artifacts = allNodes.filter((node) => node.kind === 'artifact');
     const duplicates = duplicateGroups(state);
@@ -90,28 +105,46 @@ export function computeFrontier(state, options = {}) {
         });
     }
 
-    // ── verify：假设没有证据 ──
+    // ── gate：未决 claim 大多没有论据链时，先补链，不直接推 verify ──
+    if (gateActive) {
+        const dust = shape.topics.flatMap((topic) => topic.dustIds ?? []);
+        suggestions.push({
+            type: 'triage',
+            priority: 112,
+            nodeId: focus?.id ?? null,
+            targetId: null,
+            title: '先补论据链',
+            reason: `${shape.gate.reason} 先把已有 evidence/conclusion 用 link 接到对应 claim，或关闭、合并、标记 parked 的 dust claim；在 linkage 达到 ${shape.gate.threshold} 之前，暂缓新的验证实验。`,
+            basis: [...new Set([...unverified.slice(0, 4).map((node) => node.id), ...dust.slice(0, 4)])],
+        });
+        notes.push(`形状：${shape.verdict}；未决 ${shape.totals.openClaims}、有据 ${shape.totals.linkedClaims}（linkage ${shape.totals.linkage}）、dust ${shape.totals.dustCount}。`);
+        avoid.push({ nodeId: null, reason: 'linkage 未达标前不要直接跑昂贵实验；先复用/补齐已有证据。' });
+    }
+
+    // ── verify / attach：假设没有证据 ──
     for (const hypothesis of unverified.slice(0, 3)) {
         const overconfident = typeof hypothesis.confidence === 'number' && hypothesis.confidence >= 0.75;
         suggestions.push({
-            type: 'verify',
-            priority: overconfident ? 95 : 88,
+            type: gateActive ? 'attach' : 'verify',
+            priority: (overconfident ? 95 : 88) + activityBoost(hypothesis, options.sessionId),
             nodeId: hypothesis.id,
             targetId: hypothesis.id,
-            title: `验证「${shortTitle(hypothesis)}」`,
-            reason: `假设 ${hypothesis.id} 尚无证据支撑（子树里的 evidence 与指向它的 supports 边都没有）${overconfident ? `，但置信度已达 ${hypothesis.confidence}（过度自信风险）` : ''}。优先设计一个能证伪它的最小实验/检索，而不是继续加码。`,
+            title: gateActive ? `为「${shortTitle(hypothesis)}」补证据` : `验证「${shortTitle(hypothesis)}」`,
+            reason: gateActive
+                ? `假设 ${hypothesis.id} 尚无证据支撑。先在已有 evidence/conclusion 中找到可复用的一条并用 link 接到它；确实没有可复用时，再设计最小验证，并把结果作为 evidence 挂回来。`
+                : `假设 ${hypothesis.id} 尚无证据支撑（子树里的 evidence 与指向它的 supports 边都没有）${overconfident ? `，但置信度已达 ${hypothesis.confidence}（过度自信风险）` : ''}。优先设计一个能证伪它的最小实验/检索，而不是继续加码。`,
             basis: [hypothesis.id, ...childrenOf(state, hypothesis.id).slice(0, 4).map((node) => node.id)],
         });
     }
 
     // ── resolve：开放问题/未决决策 ──
-    const unresolved = allNodes.filter(
+    const unresolved = rankByActivity(allNodes.filter(
         (node) => (node.kind === 'question' || node.kind === 'decision') && (node.status === 'open' || node.status === 'active'),
-    );
+    ), options.sessionId);
     for (const node of unresolved.slice(0, 2)) {
         suggestions.push({
             type: 'resolve',
-            priority: node.kind === 'decision' ? 78 : 72,
+            priority: (node.kind === 'decision' ? 78 : 72) + activityBoost(node, options.sessionId),
             nodeId: node.id,
             targetId: node.id,
             title: `收敛「${shortTitle(node)}」`,
@@ -221,7 +254,7 @@ export function computeFrontier(state, options = {}) {
             : '';
         suggestions.push({
             type: 'revive',
-            priority: 34,
+            priority: 34 + activityBoost(dead, options.sessionId),
             nodeId: dead.id,
             targetId: dead.id,
             title: `复查死路「${shortTitle(dead)}」`,
@@ -262,6 +295,12 @@ export function computeFrontier(state, options = {}) {
         return String(left.nodeId ?? '').localeCompare(String(right.nodeId ?? ''));
     });
     const limited = mixSuggestions(sorted, limit);
+    const plan = computePlan(state, {
+        focusId: focus?.id ?? null,
+        sessionId: options.sessionId,
+        now: options.now,
+        staleMs: options.staleMs,
+    });
 
     return {
         focus: focus === null ? null : { id: focus.id, kind: focus.kind, status: focus.status, title: focus.title },
@@ -269,6 +308,12 @@ export function computeFrontier(state, options = {}) {
         avoid: dedupeBy(avoid, (item) => item.nodeId),
         notes,
         stats,
+        shape: {
+            verdict: shape.verdict,
+            gate: shape.gate,
+            totals: shape.totals,
+        },
+        plan,
         generatedAt: new Date().toISOString(),
     };
 }
@@ -281,8 +326,8 @@ function mixSuggestions(sorted, limit) {
         counts.set(item.type, (counts.get(item.type) ?? 0) + 1);
     };
     // 先保证至少一条验证类、一条收敛/停止类（如果存在）。
-    const verify = sorted.find((item) => item.type === 'verify' || item.type === 'resolve');
-    const converge = sorted.find((item) => item.type === 'consolidate' || item.type === 'stop');
+    const verify = sorted.find((item) => item.type === 'attach' || item.type === 'verify' || item.type === 'resolve');
+    const converge = sorted.find((item) => item.type === 'triage' || item.type === 'consolidate' || item.type === 'stop');
     if (converge !== undefined) push(converge);
     if (verify !== undefined && verify !== converge) push(verify);
     for (const item of sorted) {
@@ -415,6 +460,32 @@ function maxDepth(state) {
         if (depth > max) max = depth;
     }
     return max;
+}
+
+/** 本会话节点的建议加一点权重，让排序里也能体现「先做眼前的」。 */
+function activityBoost(node, sessionId) {
+    return sessionId !== null && sessionId !== undefined && node.sessionId === sessionId ? 4 : 0;
+}
+
+function updatedAtOf(node) {
+    const at = Date.parse(node.updatedAt ?? '');
+    return Number.isFinite(at) ? at : 0;
+}
+
+/** 本会话节点优先，其次按最近更新：避免旧会话节点长期占据 limit 窗口。 */
+function rankByActivity(items, sessionId) {
+    const inSession = (node) => (sessionId !== null && sessionId !== undefined && node.sessionId === sessionId ? 1 : 0);
+    return [...items].sort((left, right) => inSession(right) - inSession(left)
+        || updatedAtOf(right) - updatedAtOf(left));
+}
+
+/** 未验证假设：本会话优先，其次过度自信，最后按最近更新。 */
+function rankUnverified(items, sessionId) {
+    const inSession = (node) => (sessionId !== null && sessionId !== undefined && node.sessionId === sessionId ? 1 : 0);
+    const overconfident = (node) => (typeof node.confidence === 'number' && node.confidence >= 0.75 ? 1 : 0);
+    return [...items].sort((left, right) => inSession(right) - inSession(left)
+        || overconfident(right) - overconfident(left)
+        || updatedAtOf(right) - updatedAtOf(left));
 }
 
 function shortTitle(node) {

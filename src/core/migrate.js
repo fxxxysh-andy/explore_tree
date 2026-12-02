@@ -9,8 +9,9 @@
  * @module core/migrate
  */
 import { childrenOf, moveNode, updateNode } from './graph.js';
+import { cleanNodeTitle, isPlaceholderTopicTitle, isRolePromptTitle } from './quality.js';
 import { similarity } from './select.js';
-import { digestBasisOf, isTopic, refreshAncestorTopics, topicDigest } from './trunk.js';
+import { digestBasisOf, isArchived, isTopic, refreshAncestorTopics, topicDigest } from './trunk.js';
 
 const LEAF_ROOT_KINDS = ['question', 'hypothesis', 'decision', 'conclusion', 'dead_end'];
 const APPROACH_KINDS = ['question', 'hypothesis', 'decision'];
@@ -224,4 +225,134 @@ export function topicDigestPatch(state, topicId) {
     if (topic === undefined || !isTopic(topic)) return null;
     const digest = topicDigest(state, topic);
     return { digest, digestSource: 'template', digestBasis: digestBasisOf(state, topic, digest) };
+}
+
+/** 用子节点标题重写坏 topic 标题时的 kind 权重：结论比决策更像可复用的研究方向。 */
+const TOPIC_TITLE_KIND_WEIGHT = {
+    conclusion: 6,
+    decision: 5,
+};
+
+/** 过程旁白/单字状态经常来自子代理，不能拿来当主干标题。 */
+const TOPIC_TITLE_BAD_PREFIX = /^(?:note|recorded|done|todo|final|plan|read|check|try|do|maybe|perhaps|important|alternative|hold on|either|unless|because|suppose|if|in|with|the|what|where|why|how|does|did|is|are|should|can|could|would|might|i|we|it|this|that)\b/iu;
+
+function looksLikeDescriptiveTitle(title) {
+    const text = String(title ?? '').trim();
+    if (text.length < 6) return false;
+    // 计数/排名（「1 阻断、6 中、7 低」）和截断片段都不是主题。
+    if (/^[\d０-９]/u.test(text) || /(?:…|\.\.\.)$/u.test(text)) return false;
+    // Markdown 表格/标题/代码块和破折号开头都是截断片段，不是完整主题。
+    if (/^[\s|#>`*\-–—:：]/u.test(text)) return false;
+    if (/^失败[：:]/u.test(text)) return false;
+    if (TOPIC_TITLE_BAD_PREFIX.test(text)) return false;
+    const cjk = (text.match(/[\u3400-\u9fff]/gu) ?? []).length;
+    const words = text.split(/\s+/u).filter(Boolean);
+    // 英文标题至少三个词，避免「Recorded」「Plan」这类状态词。
+    if (cjk === 0 && words.length < 3) return false;
+    return true;
+}
+
+function topicTitleCandidate(node) {
+    // 只用结论/决策：旧图里假设/问题多为子代理的过程疑问，拿来当主题会误导。
+    if (node.kind !== 'conclusion' && node.kind !== 'decision') return null;
+    const title = cleanNodeTitle(String(node.title ?? '').trim(), 60);
+    if (!looksLikeDescriptiveTitle(title)) return null;
+    if (isRolePromptTitle(title) || isPlaceholderTopicTitle(title)) return null;
+    let score = TOPIC_TITLE_KIND_WEIGHT[node.kind] ?? 2;
+    if (title.length >= 8) score += 1;
+    return { title, score };
+}
+
+/** 在 topic 的直接/二层子节点里挑一个最像研究方向的标题。 */
+function bestChildTitle(state, topic) {
+    let best = null;
+    const visit = (parentId, depth) => {
+        for (const child of childrenOf(state, parentId)) {
+            if (child.kind === 'topic') continue;
+            if (child.kind !== 'step' && child.kind !== 'action' && child.kind !== 'artifact') {
+                const candidate = topicTitleCandidate(child);
+                if (candidate !== null && (best === null || candidate.score > best.score)) best = candidate;
+            }
+            if (depth > 1) visit(child.id, depth - 1);
+        }
+    };
+    visit(topic.id, 2);
+    return best?.title ?? null;
+}
+
+/** 子节点没有可用标题时，退回 topic.summary 的首行。 */
+function summaryTitleOf(topic) {
+    const raw = String(topic.summary ?? '').trim();
+    if (raw === '') return null;
+    const firstLine = raw.split(/\r?\n/u)[0].trim();
+    if (firstLine.length < 4 || isRolePromptTitle(firstLine) || isPlaceholderTopicTitle(firstLine)) return null;
+    const title = cleanNodeTitle(firstLine, 60);
+    return looksLikeDescriptiveTitle(title) ? title : null;
+}
+
+/**
+ * 旧图 topic 标题治理计划：只改角色提示/占位标题，人工标题与已归档主题不动。
+ *
+ * 替换标题只取 topic 子节点里最像研究方向的标题（结论/决策），
+ * 其次取 topic.summary 首行；两者都没有时跳过，等人工补。
+ *
+ * @param {object} state
+ * @param {{limit?: number}} [options]
+ * @returns {{changes: object[], skipped: object[]}}
+ */
+export function planTopicTitleMigration(state, options = {}) {
+    const limit = Number.isInteger(options.limit) ? options.limit : 200;
+    const changes = [];
+    const skipped = [];
+    const topics = [...state.nodes.values()].filter((node) => isTopic(node));
+    for (const topic of topics) {
+        const tags = Array.isArray(topic.tags) ? topic.tags : [];
+        if (tags.includes('manual')) {
+            skipped.push({ id: topic.id, reason: '人工标题' });
+            continue;
+        }
+        if (isArchived(topic)) {
+            skipped.push({ id: topic.id, reason: '已归档' });
+            continue;
+        }
+        const rolePrompt = isRolePromptTitle(topic.title);
+        const placeholder = isPlaceholderTopicTitle(topic.title);
+        if (!rolePrompt && !placeholder) continue;
+        const after = bestChildTitle(state, topic) ?? summaryTitleOf(topic);
+        if (after === null || after === topic.title) {
+            skipped.push({ id: topic.id, reason: '没有可用子标题或摘要' });
+            continue;
+        }
+        changes.push({
+            id: topic.id,
+            sessionId: topic.sessionId ?? null,
+            before: topic.title,
+            after,
+            reason: rolePrompt ? '角色提示' : '占位标题',
+        });
+    }
+    return { changes: changes.slice(0, limit), skipped };
+}
+
+/**
+ * 应用标题治理计划。
+ *
+ * 直接改 node.title 而不走 updateNode：迁移不应把沉睡主题的 updatedAt 刷新成今天，
+ * 否则它们会重新挤进简报的「最近活跃」排序。
+ *
+ * @param {object} state
+ * @param {{changes: object[]}} plan
+ */
+export function applyTopicTitleMigration(state, plan) {
+    let updated = 0;
+    for (const change of plan.changes) {
+        const topic = state.nodes.get(change.id);
+        if (topic === undefined || !isTopic(topic)) continue;
+        topic.title = change.after;
+        const tags = Array.isArray(topic.tags) ? [...topic.tags] : [];
+        if (!tags.includes('topic-title-migrated')) tags.push('topic-title-migrated');
+        topic.tags = tags;
+        updated += 1;
+    }
+    return { updated };
 }

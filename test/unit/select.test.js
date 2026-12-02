@@ -119,6 +119,22 @@ test('claimQualityGate：计划句、泛化确认与推理前提折叠为 note�
     assert.equal(classifyClaim('证据：工具调用的聚合顺序会影响结果').kind, 'evidence');
 });
 
+
+test('claimQualityGate：时间戳片段、路径计划与元问题不落节点', () => {
+    const fragment = classifyClaim('likely 12:10–12:20). Use 12:10–12:24 maybe. We do not have timestamps.');
+    assert.equal(fragment.kind, 'note');
+    assert.equal(fragment.qualityGate, 'fragment');
+
+    const plan = classifyClaim('Maybe keep .tmp not committed; the script is useful.');
+    assert.equal(plan.kind, 'note');
+    assert.equal(plan.qualityGate, 'plan');
+
+    const meta = classifyClaim('Is that okay');
+    assert.equal(meta.kind, 'note');
+    assert.equal(meta.qualityGate, 'generic-question');
+    assert.equal(classifyClaim('Is that okay for the parser?').kind, 'question');
+});
+
 test('claimQualityGate：句首动词作名词主语时不被误判为计划句', () => {
     // 「Test output…」「Check output…」是观察句，不是祈使句；首词恰好是动词列表里的词。
     assert.equal(classifyClaim('Test output shows 4 failures in the lock test').kind, 'evidence');

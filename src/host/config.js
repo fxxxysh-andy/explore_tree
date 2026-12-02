@@ -34,6 +34,12 @@ export const DEFAULT_CONFIG = Object.freeze({
     maxOpenLeavesPerTopic: 9,
     /** 用户意图与 topic 的最低词面相似度；低于它视为新请求，不再复用旧主题。 */
     topicIntentThreshold: 0.12,
+    /** 目标复用：similar=首条实质消息相似就挂回旧目标；session=每会话新建目标。 */
+    goalMode: 'similar',
+    /** 目标复用阈值（Jaccard 词面相似）。 */
+    goalReuseThreshold: 0.42,
+    /** 每个新想法最多连几条跨轮/跨会话关系边（同目标内）。 */
+    maxThreadLinks: 3,
     /** 轮首向模型注入「研究轨迹简报」（仅当图里已有 topic；默认开，可在设置里关）。 */
     injectBrief: true,
     /** 简报范围：workspace=含同工作区其他 goal 的主干（多 agent 默认）；goal=只看当前会话 goal。 */
@@ -50,6 +56,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     expandLegacyAnswers: true,
     /** 首次打开旧图时，合并同会话同轮的重复 step（如 turn/start 与 midway 各建一个）。 */
     mergeDuplicateSteps: true,
+    /** 首次打开旧图时，把「Final answer / Let me…」这类纯自我指令叶节点标为归档（不删除）。 */
+    archiveNoiseNodes: true,
     /**
      * 打开一个「本工作区还没有图」的旧会话时，回放它的历史事件，
      * 从 reasoning 块补建研究树（不调用模型、只做确定性提取）。
@@ -111,9 +119,12 @@ export const DEFAULT_CONFIG = Object.freeze({
     /** 后台 LLM 辅助提取。默认关闭：默认路径不产生额外模型调用。 */
     llm: Object.freeze({
         enabled: false,
+        /** 语义建树主路径：路由来自「AI 解析」设置；无路由时自动回退确定性提取。 */
+        primary: true,
         provider: undefined,
         model: undefined,
         maxClaims: 6,
+        planMaxNodes: 12,
         maxInputChars: 12000,
         timeoutMs: 20000,
         maxOutputTokens: 1200,
@@ -156,6 +167,10 @@ function strategyOf(value) {
 
 function briefScopeOf(value) {
     return value === 'goal' ? 'goal' : DEFAULT_CONFIG.briefScope;
+}
+
+function goalModeOf(value) {
+    return value === 'session' ? 'session' : DEFAULT_CONFIG.goalMode;
 }
 
 function noteModeOf(value) {
@@ -217,6 +232,9 @@ export function normalizeConfig(raw) {
         topicSeedMinClaims: num(extract.topicSeedMinClaims ?? input.topicSeedMinClaims, DEFAULT_CONFIG.topicSeedMinClaims, 1, 50),
         maxOpenLeavesPerTopic: num(extract.maxOpenLeavesPerTopic ?? input.maxOpenLeavesPerTopic, DEFAULT_CONFIG.maxOpenLeavesPerTopic, 1, 100),
         topicIntentThreshold: floatNum(extract.topicIntentThreshold ?? input.topicIntentThreshold, DEFAULT_CONFIG.topicIntentThreshold, 0, 1),
+        goalMode: goalModeOf(extract.goalMode ?? input.goalMode),
+        goalReuseThreshold: floatNum(extract.goalReuseThreshold ?? input.goalReuseThreshold, DEFAULT_CONFIG.goalReuseThreshold, 0, 1),
+        maxThreadLinks: num(extract.maxThreadLinks ?? input.maxThreadLinks, DEFAULT_CONFIG.maxThreadLinks, 1, 10),
         injectBrief: bool(input.injectBrief ?? extract.injectBrief, DEFAULT_CONFIG.injectBrief),
         briefScope: briefScopeOf(input.briefScope ?? extract.briefScope),
         briefMaxChars: num(input.briefMaxChars ?? extract.briefMaxChars, DEFAULT_CONFIG.briefMaxChars, 200, 4000),
@@ -225,6 +243,7 @@ export function normalizeConfig(raw) {
         repairOrphanSteps: bool(extract.repairOrphanSteps ?? input.repairOrphanSteps, DEFAULT_CONFIG.repairOrphanSteps),
         expandLegacyAnswers: bool(extract.expandLegacyAnswers ?? input.expandLegacyAnswers, DEFAULT_CONFIG.expandLegacyAnswers),
         mergeDuplicateSteps: bool(extract.mergeDuplicateSteps ?? input.mergeDuplicateSteps, DEFAULT_CONFIG.mergeDuplicateSteps),
+        archiveNoiseNodes: bool(extract.archiveNoiseNodes ?? input.archiveNoiseNodes, DEFAULT_CONFIG.archiveNoiseNodes),
         backfillHistory: bool(extract.backfillHistory ?? input.backfillHistory, DEFAULT_CONFIG.backfillHistory),
         maxAutoNodesPerTurn: num(extract.maxAutoNodesPerTurn ?? input.maxAutoNodesPerTurn, DEFAULT_CONFIG.maxAutoNodesPerTurn, 1, 2000),
         maxThoughtNodesPerTurn: num(extract.maxThoughtNodesPerTurn ?? input.maxThoughtNodesPerTurn, DEFAULT_CONFIG.maxThoughtNodesPerTurn, 0, 500),
@@ -252,9 +271,11 @@ export function normalizeConfig(raw) {
         http: bool(input.http, DEFAULT_CONFIG.http),
         llm: {
             enabled: bool(llm.enabled, false),
+            primary: bool(llm.primary, DEFAULT_CONFIG.llm.primary),
             provider: nonEmptyString(llm.provider),
             model: nonEmptyString(llm.model),
             maxClaims: num(llm.maxClaims, DEFAULT_CONFIG.llm.maxClaims, 1, 20),
+            planMaxNodes: num(llm.planMaxNodes, DEFAULT_CONFIG.llm.planMaxNodes, 1, 40),
             maxInputChars: num(llm.maxInputChars, DEFAULT_CONFIG.llm.maxInputChars, 1000, 60000),
             timeoutMs: num(llm.timeoutMs, DEFAULT_CONFIG.llm.timeoutMs, 1000, 120000),
             maxOutputTokens: num(llm.maxOutputTokens, DEFAULT_CONFIG.llm.maxOutputTokens, 128, 8192),
@@ -290,9 +311,13 @@ export function extractConfigOf(config) {
         topicSeedMinClaims: config.topicSeedMinClaims,
         maxOpenLeavesPerTopic: config.maxOpenLeavesPerTopic,
         topicIntentThreshold: config.topicIntentThreshold,
+        goalMode: config.goalMode,
+        goalReuseThreshold: config.goalReuseThreshold,
+        maxThreadLinks: config.maxThreadLinks,
         ignoreTools: config.ignoreTools,
         compactLegacyActions: config.compactLegacyActions,
         repairOrphanSteps: config.repairOrphanSteps,
+        archiveNoiseNodes: config.archiveNoiseNodes,
         maxAutoNodesPerTurn: config.maxAutoNodesPerTurn,
         maxThoughtNodesPerTurn: config.maxThoughtNodesPerTurn,
         maxThoughtUnitsPerBlock: config.maxThoughtUnitsPerBlock,

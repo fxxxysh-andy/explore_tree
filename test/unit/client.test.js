@@ -392,8 +392,10 @@ describe('lib/client.js bundle contract', () => {
             },
         });
         const tree = settingsEntry.component({});
-        const json = JSON.stringify(tree);
-        for (const text of ['研究轨迹', '显示', '过滤', '自动刷新', '紧凑模式', '大纲', '详情栏', '隐藏动作', '隐藏产物', '隐藏笔记', '只看待办', '仅本会话', 'AI 解析', '显示 AI 解析', '恢复默认']) {
+        const card = findAll(tree, (node) => typeof node.type === 'function' && node.type.name === 'AnalysisConfigCard')[0];
+        assert.ok(card, '设置页应挂载模型路由卡');
+        const json = JSON.stringify(tree) + JSON.stringify(card.type({}));
+        for (const text of ['研究轨迹', '显示', '过滤', '自动刷新', '紧凑模式', '大纲', '详情栏', '隐藏动作', '隐藏产物', '隐藏笔记', '只看待办', '仅本会话', 'AI 解析', '显示 AI 解析', '模型路由', '正在读取宿主模型路由…', '恢复默认']) {
             assert.ok(json.includes(text), '设置页应包含「' + text + '」');
         }
         assert.ok(!json.includes('正在读取研究图'), '设置页不应触发面板请求/加载态');
@@ -488,5 +490,116 @@ describe('lib/client.js bundle contract', () => {
         const tree = settingsEntry.component({});
         const auto = findAll(tree, (node) => typeof node.type === 'function' && node.type.name === 'ToggleRow' && node.props.title === '自动刷新')[0];
         assert.equal(auto.props.checked, true, '损坏值不应影响默认偏好');
+    });
+
+    it('工作区路径读取容忍空快照，首次刷新不再整块空白', () => {
+        const source = fs.readFileSync(bundlePath, 'utf8');
+        const start = source.indexOf('        function workspacePath');
+        const end = source.indexOf('        function workspaceLabel');
+        assert.ok(start > 0 && end > start, 'workspacePath 应在 bundle 中');
+        const sandbox = { console };
+        vm.createContext(sandbox);
+        vm.runInContext(`${source.slice(start, end)}\nthis.workspacePath = workspacePath;`, sandbox);
+
+        // 首次刷新时 state.snapshot 为 null，调用方传 previous.snapshot?.workspace 即 undefined；
+        // 旧实现直接读 item.path，抛 TypeError，conversation.view 整个页签空白。
+        assert.equal(sandbox.workspacePath(undefined), '');
+        assert.equal(sandbox.workspacePath(null), '');
+        assert.equal(sandbox.workspacePath('D:/x'), '');
+        assert.equal(sandbox.workspacePath({ path: 'D:/x' }), 'D:/x');
+        assert.equal(sandbox.workspacePath({ cwd: 'D:/y' }), 'D:/y');
+        assert.equal(sandbox.workspacePath({ root: 'D:/z' }), 'D:/z');
+    });
+
+    it('自适应布局把并列主题铺开，不压成一条纵向长链', () => {
+        const source = fs.readFileSync(bundlePath, 'utf8');
+        const start = source.indexOf('        function layoutTree');
+        const end = source.indexOf('        function pathOf');
+        assert.ok(start > 0 && end > start, 'layoutTree 应在 bundle 中');
+        const sandbox = { console };
+        vm.createContext(sandbox);
+        vm.runInContext(`
+            var CARD_NORMAL = { cardW: 280, cardH: 148, gapX: 22, gapY: 44 };
+            function nodeById(nodes) {
+                var byId = new Map();
+                for (var i = 0; i < nodes.length; i += 1) byId.set(nodes[i].id, nodes[i]);
+                return byId;
+            }
+            function childrenMap(nodes) {
+                var map = new Map();
+                for (var i = 0; i < nodes.length; i += 1) {
+                    var node = nodes[i];
+                    if (node.parentId === null || node.parentId === undefined) continue;
+                    if (!map.has(node.parentId)) map.set(node.parentId, []);
+                    map.get(node.parentId).push(node);
+                }
+                map.forEach(function (list) {
+                    list.sort(function (a, b) { return (a.order ?? 0) - (b.order ?? 0); });
+                });
+                return map;
+            }
+            ${source.slice(start, end)}
+            this.layoutTree = layoutTree;
+        `, sandbox);
+
+        const nodes = [{ id: 'g', parentId: null, kind: 'goal', title: '目标', order: 0 }];
+        for (let topic = 0; topic < 3; topic += 1) {
+            nodes.push({ id: `t${topic}`, parentId: 'g', kind: 'topic', title: `主题 ${topic}`, order: topic + 1 });
+            for (let child = 0; child < 5; child += 1) {
+                nodes.push({ id: `t${topic}-${child}`, parentId: `t${topic}`, kind: 'evidence', title: `证据 ${child}`, order: child + 1 });
+            }
+        }
+
+        const dims = { cardW: 280, cardH: 148, gapX: 22, gapY: 44 };
+        const layout = sandbox.layoutTree(nodes, new Set(), dims);
+        assert.ok(layout.width > 920, '自适应宽度应超过旧的固定 920px 上限');
+        const depth1 = layout.rows.filter((row) => row.depth === 1);
+        const byY = new Map();
+        for (const row of depth1) {
+            if (!byY.has(row.y)) byY.set(row.y, []);
+            byY.get(row.y).push(row.node.id);
+        }
+        assert.ok([...byY.values()].some((ids) => ids.length >= 2), '至少两个并列主题应在同一行');
+        for (let i = 0; i < layout.rows.length; i += 1) {
+            for (let j = i + 1; j < layout.rows.length; j += 1) {
+                const a = layout.rows[i];
+                const b = layout.rows[j];
+                const overlap = a.x < b.x + dims.cardW && b.x < a.x + dims.cardW
+                    && a.y < b.y + dims.cardH && b.y < a.y + dims.cardH;
+                assert.ok(!overlap, `卡片不应重叠：${a.node.id} / ${b.node.id}`);
+            }
+        }
+    });
+
+    it('宽分支门控：保留主干 topic 与最近更新的并列节点', () => {
+        const source = fs.readFileSync(bundlePath, 'utf8');
+        const start = source.indexOf('        var WIDE_BRANCH_LIMIT');
+        const end = source.indexOf('        function layoutTree');
+        assert.ok(start > 0 && end > start, '门控实现应在 bundle 中');
+        const sandbox = { console };
+        vm.createContext(sandbox);
+        vm.runInContext(`${source.slice(start, end)}\nthis.gate = gateWideBranches;`, sandbox);
+
+        const nodes = [{ id: 'g', parentId: null, kind: 'goal', title: '目标', order: 0 }];
+        for (let index = 0; index < 12; index += 1) {
+            nodes.push({
+                id: `t${index}`,
+                parentId: 'g',
+                kind: 'topic',
+                title: `主题 ${index}`,
+                order: index + 1,
+                updatedAt: `2026-11-${String(index + 1).padStart(2, '0')}T00:00:00.000Z`,
+            });
+        }
+        nodes.push({ id: 'step-new', parentId: 'g', kind: 'step', title: '最新轮次', order: 99, updatedAt: '2026-12-01T00:00:00.000Z' });
+        const out = sandbox.gate(nodes, {}, { limit: 10, priorityIds: new Set() });
+        const visible = out.filter((node) => node.parentId === 'g' && node.kind !== 'more');
+        assert.equal(visible.length, 10);
+        assert.ok(visible.some((node) => node.id === 't0'), '第一个 topic 是主干入口，不能被折进更多');
+        assert.ok(visible.some((node) => node.id === 't11'), '应优先保留最近的 topic');
+        assert.ok(!visible.some((node) => node.id === 'step-new'), '过程节点让位给主题');
+        assert.ok(!visible.some((node) => node.id === 't2'), '超出名额的较早 topic 进入更多');
+        const more = out.find((node) => node.id === '__more__:g');
+        assert.equal(more.title, '＋3 个并列分支');
     });
 });

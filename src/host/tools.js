@@ -37,6 +37,10 @@ import {
 
 const READ_ACTIONS = ['overview', 'stats', 'frontier', 'walk', 'team', 'find', 'node', 'path', 'tree', 'subtree', 'trunk', 'brief'];
 const RECORD_ACTIONS = ['add', 'update', 'link', 'close', 'reopen', 'merge', 'move', 'promote', 'assign', 'handoff', 'digest', 'archive', 'rollback'];
+// 一层能承载的并列子节点上限：超过后继续平铺会让树退化成列表。
+// topic 是主要语义容器，略宽；goal 下通常只放 topic 与总纲，更窄。
+const CHILD_CAP_BY_KIND = { goal: 12, topic: 10 };
+const CHILD_CAP_DEFAULT = 8;
 
 const commonTextOutput = {
     type: 'object',
@@ -123,6 +127,31 @@ function resolveFocusId(state, requested, sessionId) {
     return nodes.length > 0 ? nodes[nodes.length - 1].id : null;
 }
 
+/**
+ * add 省略 parentId 时的落点：step 是时间桶、action/artifact/note 是过程旁白，
+ * 都不适合继续承接下一轮的想法。沿父链上提到最近的 topic/goal，让默认写入
+ * 落在语义容器里，而不是把 step 变成一辆不断加挂的列车。
+ */
+function resolveAddParentId(state, sessionId) {
+    const base = resolveFocusId(state, undefined, sessionId);
+    if (base === null) return null;
+    const node = state.nodes.get(base);
+    if (node === undefined) return base;
+    if (!['step', 'action', 'artifact', 'note'].includes(node.kind)) return base;
+    let cursor = node.parentId === null || node.parentId === undefined ? undefined : state.nodes.get(node.parentId);
+    const guard = new Set();
+    while (cursor !== undefined && !guard.has(cursor.id)) {
+        guard.add(cursor.id);
+        if (cursor.kind === 'topic' || cursor.kind === 'goal') return cursor.id;
+        cursor = cursor.parentId === null || cursor.parentId === undefined ? undefined : state.nodes.get(cursor.parentId);
+    }
+    return base;
+}
+
+function childCapFor(kind) {
+    return Number.isInteger(CHILD_CAP_BY_KIND[kind]) ? CHILD_CAP_BY_KIND[kind] : CHILD_CAP_DEFAULT;
+}
+
 /** 记录写操作后，把会话焦点移到新节点（只改图内会话状态，不动对话）。 */
 async function focusSession(store, sessionId, nodeId) {
     if (sessionId === null || nodeId === null) return;
@@ -146,7 +175,7 @@ function pickList(value) {
 export function buildToolDefinitions(service) {
     const readTool = {
         name: 'explore_tree',
-        description: '读取当前工作区的研究轨迹树（只读，返回缩略视图而不是整棵树）。action: overview=目标/焦点/未决/死路/最近/建议; walk=沿当前分支展开（路径/子节点/未决叶/缺口/下一步与 add 模板）; team=与 Agent Teams 协作（读取真实成员/任务；我的主题/待认领/租约过期/冲突；任务用 description 的 [explore-tree:n12] 标记挂回节点）; trunk=摘要主干（goal→topic→叶根，含 digest，交流/交接用）; brief=≤400 字研究简报（轮首/压缩后读）; frontier=全局下一步建议与应避免方向; stats=统计（含 per-actor 创建/更新分布）; find=按关键词找节点; node=节点详情; path=到根路径; tree=从根/指定节点的缩略子树（受 depth 限制）; subtree=以某节点为根的子树（需 id）。沿树推进用 walk（焦点用 id/focus，省略则用会话游标）；多 agent 认领/交接前先 team。开始新方向前先 overview；接续长期研究先 trunk/brief，避免重复造轮子。',
+        description: '读取当前工作区的研究轨迹树（只读，返回缩略视图而不是整棵树）。action: overview=目标/焦点/未决/死路/最近/建议; walk=沿当前分支展开（路径/子节点/未决叶/缺口/下一步与 add 模板）; team=与 Agent Teams 协作（读取真实成员/任务；我的主题/待认领/租约过期/冲突；任务用 description 的 [explore-tree:n12] 标记挂回节点）; trunk=摘要主干（goal→topic→叶根，含 digest，交流/交接用）; brief=≤400 字研究简报（轮首/压缩后读）; frontier=全局下一步建议与应避免方向; stats=统计（含 per-actor 创建/更新分布）; find=按关键词找节点; node=节点详情; path=到根路径; tree=从根/指定节点的缩略子树（受 depth 限制）; subtree=以某节点为根的子树（需 id）。沿树推进用 walk（显式 id/focus 会把会话写入光标移到该节点，随后 add 默认挂到它下面；省略则用会话游标）；多 agent 认领/交接前先 team。开始新方向前先 overview；接续长期研究先 trunk/brief，避免重复造轮子。',
         parameters: {
             type: 'object',
             properties: {
@@ -189,6 +218,11 @@ export function buildToolDefinitions(service) {
                             limit: limit ?? 6,
                             maxWidth: service.config?.maxOpenLeavesPerTopic,
                         });
+                        // 显式 walk 到一个分支 = 把会话写入光标移过去；否则下一步 add
+                        // 会落回旧的 topic 焦点，模型看起来「走到一半又跳回局部」。
+                        if ((typeof args.id === 'string' || typeof args.focus === 'string') && requested !== null) {
+                            await focusSession(store, sessionId, requested);
+                        }
                         return { ok: true, action, text: renderWalk(result) };
                     }
                     case 'team': {
@@ -284,7 +318,8 @@ export function buildToolDefinitions(service) {
                 expectedRevision: { type: 'integer', minimum: 1, description: 'CAS：期望目标节点（add 为父节点）当前的 nodeVersion；不匹配返回 STALE_REVISION，调用方应重读后再写。' },
                 renew: { type: 'boolean', description: 'assign：续租而不是释放/换人。' },
                 steal: { type: 'boolean', description: 'assign：强制抢占（仅 curator 使用；保留旧 owner 的审计字段）。' },
-                parentId: { type: 'string', description: 'add/move 的父节点 id；add 省略时挂到当前焦点，传空字符串表示新建根。' },
+                parentId: { type: 'string', description: 'add/move 的父节点 id；add 省略时挂到当前焦点（step/action/artifact/note 会自动上提到最近的 topic/goal），传空字符串表示新建根。' },
+                allowWide: { type: 'boolean', description: 'add：默认拒绝在已达并列宽度上限的父节点下继续平铺（goal 12 / topic 10 / 其它 8）。只有明确要批量导入时才传 true。' },
                 kind: { type: 'string', description: 'add 的节点类型；update 时可改。' },
                 title: { type: 'string', description: '节点标题（一句话）。' },
                 summary: { type: 'string', description: '摘要：理由、证据、引用；失败节点必须写失败原因。' },
@@ -310,7 +345,7 @@ export function buildToolDefinitions(service) {
                 stepId: { type: 'string', description: 'add/update：产生该节点的时间线 step id（保留时间轴，不再当父节点）。' },
                 children: {
                     type: 'array',
-                    description: 'add 时可一次创建一层子节点（最多 20 个），省去「先建父、再逐个挂子」的往返；不支持子节点再带 children。',
+                    description: 'add 时可一次创建一层子节点（最多 20 个），省去「先建父、再逐个挂子」的往返；未传 allowWide 时整批仍受新建节点自身宽度上限约束；不支持子节点再带 children。',
                     items: {
                         type: 'object',
                         properties: {
@@ -345,7 +380,7 @@ export function buildToolDefinitions(service) {
                             return { ok: false, action, text: 'add 需要 kind 与 title。' };
                         }
                         let parentId = args.parentId === undefined
-                            ? resolveFocusId(state, undefined, sessionId)
+                            ? resolveAddParentId(state, sessionId)
                             : (args.parentId === '' ? null : args.parentId);
                         if (args.kind === 'topic') {
                             const parent = parentId === null ? undefined : state.nodes.get(parentId);
@@ -360,6 +395,39 @@ export function buildToolDefinitions(service) {
                                     return { ok: false, action, text: 'add topic 需要一个 goal 作父节点：先 record add kind=goal。' };
                                 }
                                 parentId = goalId;
+                            }
+                        }
+                        const childInputs = Array.isArray(args.children) ? args.children.slice(0, 20) : [];
+                        if (args.allowWide !== true && childInputs.length > childCapFor(args.kind)) {
+                            const cap = childCapFor(args.kind);
+                            return {
+                                ok: false,
+                                action,
+                                code: 'BATCH_TOO_WIDE',
+                                count: childInputs.length,
+                                cap,
+                                text: `本次 add 要创建 ${args.kind} 并一次挂 ${childInputs.length} 个子节点，超过该类节点建议宽度 ${cap}。整层一次铺开同样无法阅读：先建父节点，再按主题分批挂 3–5 个子节点；确实要批量导入时才传 allowWide: true。`,
+                            };
+                        }
+                        if (parentId !== null && args.allowWide !== true) {
+                            const parent = state.nodes.get(parentId);
+                            if (parent !== undefined) {
+                                const cap = childCapFor(parent.kind);
+                                const count = childrenOf(state, parentId).length;
+                                // topic 是容器也是宽度治理的恢复路径：goal/topic 已经很宽时，
+                                // 仍然要允许再拆一个 topic，否则旧图会彻底写不进去。
+                                const topicRecovery = args.kind === 'topic' && (parent.kind === 'goal' || parent.kind === 'topic');
+                                if (count >= cap && !topicRecovery) {
+                                    return {
+                                        ok: false,
+                                        action,
+                                        code: 'PARENT_TOO_WIDE',
+                                        parentId,
+                                        count,
+                                        cap,
+                                        text: `父节点 ${parentId}（${parent.kind}）已有 ${count} 个直接子节点，达到上限 ${cap}。继续平铺会让这一层无法阅读。先选一条恢复路径：①把同层结论综合成一个 decision/conclusion 挂到上一层；②拆成新的 topic 再分组；③用 link supports/contradicts/refines 把并列节点连起来，再收束成一个 decision。确实要批量导入时才传 allowWide: true。`,
+                                    };
+                                }
                             }
                         }
                         const actor = actorOf(args, exec);
@@ -396,7 +464,6 @@ export function buildToolDefinitions(service) {
                             },
                         });
                         const created = op.node;
-                        const childInputs = Array.isArray(args.children) ? args.children.slice(0, 20) : [];
                         const createdChildren = [];
                         for (const child of childInputs) {
                             if (child === null || typeof child !== 'object') continue;

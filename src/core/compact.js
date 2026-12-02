@@ -295,9 +295,19 @@ export function renderFrontier(result) {
         const target = item.targetId !== null && item.targetId !== undefined ? ` → ${item.targetId}` : '';
         lines.push(`  [${item.type}]${target} ${truncate(item.reason, 220)}`);
     }
+    if (result.plan !== null && result.plan !== undefined && Array.isArray(result.plan.steps) && result.plan.steps.length > 0) {
+        lines.push(`执行计划（${result.plan.verdict}）：`);
+        for (const step of result.plan.steps) {
+            const target = step.targetId ? ` → ${step.targetId}` : '';
+            lines.push(`  ${step.slot}. [${step.move}]${target} ${truncate(step.probe, 220)}`);
+        }
+    }
     if (result.avoid.length > 0) {
         lines.push(`避免：`);
-        for (const item of result.avoid) lines.push(`  ${item.nodeId} ${truncate(item.reason, 160)}`);
+        for (const item of result.avoid) {
+            const target = item.nodeId ? ` ${item.nodeId}` : '';
+            lines.push(`  ${target} ${truncate(item.reason, 160)}`);
+        }
     }
     if (result.notes.length > 0) {
         lines.push('备注：');

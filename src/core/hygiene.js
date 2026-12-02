@@ -11,6 +11,7 @@
  */
 import { childrenOf } from './graph.js';
 import { isLeafRootKind } from './model.js';
+import { isSelfInstruction } from './quality.js';
 import { isQuestionText } from './select.js';
 
 /** 待解决的节点状态。 */
@@ -21,6 +22,8 @@ export const OPEN_KINDS = Object.freeze(['question', 'hypothesis', 'decision']);
 export const AUTO_CURATED_TAG = 'auto-curated';
 export const STALE_TOPIC_TAG = 'stale-topic';
 export const NOISE_TAG = 'reasoning-noise';
+/** 旧图清理：标题与摘要都只是「我要去做什么」的自动叶节点。 */
+export const QUALITY_NOISE_TAG = 'quality-noise';
 
 /** 显式阻塞项的标签：无论标题多像旁白，都不参与自动收敛。 */
 export function hasBlockerTag(node) {
@@ -343,4 +346,48 @@ export function planOpenCleanup(state, options = {}) {
 
     stats.openAfter = stats.openBefore - stats.noise - stats.staleTopic;
     return { changes, stats, maxWidth };
+}
+
+/**
+ * 旧图一次性清理计划：把「标题和摘要都只是自我指令」的自动叶节点标成归档。
+ *
+ * 只处理 origin=auto、无子节点、已结束（done/abandoned）的 note/conclusion/
+ * decision/evidence/hypothesis；人工节点、key/blocker、已归档节点不动。
+ * 只加标签（archived/auto-curated/quality-noise），不删除节点，保留可追溯性。
+ * UI 会把 archived 节点从树/主干中隐藏，工具与快照仍可读取。
+ *
+ * @param {object} state
+ * @returns {{changes: Array<{id: string, kind: string, title: string, tags: string[]}>, stats: {scanned: number, hidden: number}}}
+ */
+export function planLegacyNoiseCleanup(state) {
+    const stats = { scanned: 0, hidden: 0 };
+    const changes = [];
+    if (state === null || state === undefined || !(state.nodes instanceof Map)) return { changes, stats };
+    const parents = new Set();
+    for (const node of state.nodes.values()) {
+        if (node.parentId !== null && node.parentId !== undefined) parents.add(node.parentId);
+    }
+    const allowed = new Set(['note', 'conclusion', 'decision', 'evidence', 'hypothesis']);
+    for (const node of state.nodes.values()) {
+        if (node.origin !== 'auto') continue;
+        if (node.status !== 'done' && node.status !== 'abandoned') continue;
+        if (!allowed.has(node.kind)) continue;
+        stats.scanned += 1;
+        if (parents.has(node.id)) continue;
+        const tags = Array.isArray(node.tags) ? node.tags : [];
+        if (tags.includes('key') || tags.includes('blocker') || tags.includes('archived')) continue;
+        if (tags.includes(AUTO_CURATED_TAG)) continue;
+        const title = String(node.title ?? '').trim();
+        const summary = String(node.summary ?? '').split('\n\n自动收敛：')[0].trim();
+        if (summary === '' || summary.length > 300) continue;
+        if (!isSelfInstruction(title) || !isSelfInstruction(summary)) continue;
+        changes.push({
+            id: node.id,
+            kind: node.kind,
+            title,
+            tags: [...new Set([...tags, AUTO_CURATED_TAG, QUALITY_NOISE_TAG, 'archived'])],
+        });
+    }
+    stats.hidden = changes.length;
+    return { changes, stats };
 }

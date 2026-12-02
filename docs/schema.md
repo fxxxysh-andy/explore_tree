@@ -8,7 +8,7 @@
 ```jsonc
 {
   "version": 2,                    // schema 版本：1 | 2
-  "workspaceRoot": "D:/ws",
+  "workspaceRoot": "/path/to/workspace",
   "createdAt": "2026-11-03T...",
   "updatedAt": "2026-11-04T...",
   "seq": 1167,                     // 下一个节点编号
@@ -84,13 +84,13 @@ P2 迁移写回后，`version` 为 2，节点数、边数、`status` 计数都�
 
 ```bash
 # 1) dry-run：只打印规则、计数、样本，不写文件
-npm run migrate-close-reason -- --workspace "D:/yky/code/explore-tree"
+npm run migrate-close-reason -- --workspace "$PWD"
 
 # 2) 确认后写回：先备份，再原子写
-npm run migrate-close-reason -- --workspace "D:/yky/code/explore-tree" --apply
+npm run migrate-close-reason -- --workspace "$PWD" --apply
 
 # 3) 回滚：只清 resolutionBy=migrated，不动 human/auto
-npm run migrate-close-reason -- --workspace "D:/yky/code/explore-tree" --revert --apply
+npm run migrate-close-reason -- --workspace "$PWD" --revert --apply
 ```
 
 行为：

@@ -13,7 +13,7 @@
 import { fingerprint } from './fingerprint.js';
 import { computeFrontier } from './frontier.js';
 import { childrenOf, isDescendant, updateNode } from './graph.js';
-import { isAutoCuratedNode } from './hygiene.js';
+import { collectOpenItems, isAutoCuratedNode } from './hygiene.js';
 import { phaseOf, statusDigest } from './status.js';
 import {
     clampText,
@@ -487,6 +487,7 @@ export function trunkFrontier(state, opts = {}) {
     const limit = Number.isInteger(opts.limit) ? Math.max(1, Math.min(10, opts.limit)) : 3;
     const items = [];
     const topics = [...state.nodes.values()].filter((node) => isTopic(node));
+    const activityNow = latestActivityAt(state);
     for (const topic of topics) {
         if (topic.status === 'done' || topic.status === 'abandoned' || isArchived(topic)) continue;
         const leaves = leafRootsOf(state, topic.id);
@@ -500,10 +501,14 @@ export function trunkFrontier(state, opts = {}) {
             });
         }
         const lease = leaseStatus(topic);
-        if (lease === 'unowned') {
-            items.push({ type: 'claim', targetId: topic.id, priority: topic.priority ?? null, reason: '未认领（assign 后可交接给 agent）' });
-        } else if (lease === 'expired') {
-            items.push({ type: 'claim', targetId: topic.id, priority: topic.priority ?? null, reason: '租约已过期，可重新认领' });
+        // 可认领只提示最近活跃的主题；沉睡的旧主题不该占轮首的认领位。
+        if ((lease === 'unowned' || lease === 'expired') && isRecentlyActiveTopic(state, topic, activityNow)) {
+            items.push({
+                type: 'claim',
+                targetId: topic.id,
+                priority: topic.priority ?? null,
+                reason: lease === 'unowned' ? '未认领（assign 后可交接给 agent）' : '租约已过期，可重新认领',
+            });
         }
         for (const leaf of leaves) {
             if (isArchived(leaf)) continue;
@@ -561,6 +566,66 @@ export function briefMaxCharsOf(value) {
     const n = Number(value);
     if (!Number.isFinite(n)) return BRIEF_MAX_CHARS;
     return Math.max(200, Math.min(4000, Math.floor(n)));
+}
+
+/** 简报标题的轻量压缩：折叠空白后按字符预算截断。 */
+function briefTitleOf(value, max) {
+    return clampText(String(value ?? '').replace(/\s+/gu, ' ').trim(), max);
+}
+
+/**
+ * 标题去重键：去掉空白/括号里的环境说明/标点，取前 12 个字符。
+ * 用于避免「目标 / 主干 / 其他主干 / 可认领」重复同一句角色提示。
+ */
+function briefTitleKey(value) {
+    const normalized = String(value ?? '')
+        .replace(/\s+/gu, '')
+        .replace(/[（(][^）)]{0,80}[）)]/gu, '')
+        .replace(/[，,。；;：:]/gu, '');
+    return normalized.slice(0, 12);
+}
+
+/** 节点最近更新时间（毫秒）；缺失/非法时返回 0，用于按活跃度排序。 */
+function updatedAtOf(node) {
+    const at = Date.parse(node?.updatedAt ?? '');
+    return Number.isFinite(at) ? at : 0;
+}
+
+/**
+ * 「最近活跃」窗口：14 天。基准取图内最新活动时间而不是墙钟，
+ * 这样回放旧图/固定日期的测试不会因为真实今天是几号而漂移。
+ */
+export const TOPIC_ACTIVITY_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+
+/** 全图最新活动时间（毫秒）；空图返回 0。 */
+export function latestActivityAt(state) {
+    let latest = 0;
+    for (const node of state?.nodes?.values?.() ?? []) {
+        latest = Math.max(latest, updatedAtOf(node));
+    }
+    return latest;
+}
+
+/** 主题自身或其直接子节点的最近活动时间（毫秒）。 */
+export function topicLastActivity(state, topic) {
+    let latest = updatedAtOf(topic);
+    for (const node of state?.nodes?.values?.() ?? []) {
+        if (node.parentId === topic.id) latest = Math.max(latest, updatedAtOf(node));
+    }
+    return latest;
+}
+
+/**
+ * 主题是否仍在活跃窗口内（默认 14 天，以图内最新活动为 now）。
+ * 用于可认领/主干建议：长期没有新节点的旧主题不再占轮首篇幅。
+ */
+export function isRecentlyActiveTopic(
+    state,
+    topic,
+    now = latestActivityAt(state),
+    windowMs = TOPIC_ACTIVITY_WINDOW_MS,
+) {
+    return now - topicLastActivity(state, topic) <= windowMs;
 }
 
 /** 在分句边界截断一行，避免把句子切成半个词。 */
@@ -625,35 +690,80 @@ export function renderBrief(state, options = {}) {
             .sort((a, b) => {
                 const done = (node) => (node.status === 'done' ? 1 : 0);
                 const priority = { P0: 0, P1: 1, P2: 2, P3: 3 };
+                // 先看活跃度：旧会话的 topic 不应因为 order 小就长期占据简报。
                 return done(a) - done(b)
+                    || updatedAtOf(b) - updatedAtOf(a)
                     || (priority[a.priority] ?? 9) - (priority[b.priority] ?? 9)
                     || (a.order ?? 0) - (b.order ?? 0);
             })
         : [];
     const digest = statusDigest(state, { sessionId });
     const digestScope = digest.scope === 'session' ? '（本会话）' : '';
-    const lines = [`【研究轨迹简报】待办 ${digest.todo.visible}${digestScope}（强 ${digest.todo.strong}）· 进行中 ${digest.doing} · 死路 ${digest.deadEnd} · 目标：${goal !== null ? clampText(goal.title, 80) : '（未建目标）'}`];
+    const lines = [`【研究轨迹简报】待办 ${digest.todo.visible}${digestScope}（强 ${digest.todo.strong}）· 进行中 ${digest.doing} · 死路 ${digest.deadEnd} · 目标：${goal !== null ? briefTitleOf(goal.title, 60) : '（未建目标）'}`];
+    // 标题去重键：同一句角色提示/项目名不在「目标 / 主干 / 其他主干 / 可认领」里反复出现。
+    const seenTitles = new Set();
+    if (goal !== null) seenTitles.add(briefTitleKey(goal.title));
     if (topics.length === 0) {
-        lines.push('主干：尚未建立（record add kind=topic 建主题，再把叶根挂上去）');
+        // 没有 topic 时不再输出固定的建主题提示；会话里已有的未决/结论比教程更有用。
+        const open = collectOpenItems(state, { sessionId, limit: 3 });
+        const pending = open.visible.map((item) => briefTitleOf(item.node.title, 40)).filter((title) => title !== '');
+        if (pending.length > 0) {
+            const more = open.visibleCount > pending.length ? `（另 ${open.visibleCount - pending.length} 项）` : '';
+            lines.push(`本会话：${pending.join('；')}${more}`);
+        } else if (sessionId !== null) {
+            const recent = [...state.nodes.values()]
+                .filter((node) => node.sessionId === sessionId && !isArchived(node))
+                .filter((node) => node.kind === 'conclusion' || node.kind === 'decision' || node.kind === 'dead_end')
+                .sort((a, b) => updatedAtOf(b) - updatedAtOf(a))
+                .slice(0, 3);
+            if (recent.length > 0) {
+                lines.push(`本会话：最近 ${recent.map((node) => `[${node.kind}] ${briefTitleOf(node.title, 40)}`).join('；')}`);
+            }
+        }
     } else {
-        const summary = topics.slice(0, 6).map((topic) => {
+        const summary = [];
+        // 本目标的主干标题即使与目标同句也保留：否则只剩「主干：（digest）」，读者不知道说的是哪条主干。
+        const ownSeen = new Set();
+        for (const topic of topics.slice(0, 6)) {
+            const key = briefTitleKey(topic.title);
+            const duplicate = key !== '' && ownSeen.has(key);
+            if (key !== '') {
+                ownSeen.add(key);
+                seenTitles.add(key);
+            }
             const label = typeof topic.digest === 'string' && topic.digest !== '' ? topic.digest : (topic.summary ?? '');
             const conflict = topicConflicts(state, topic.id).length > 0 ? '⚠冲突' : '';
-            return `${clampText(topic.title, 60)}${label !== '' ? `（${clampText(label, 60)}）` : ''}${conflict}`;
-        });
-        lines.push(`主干：${summary.join('；')}`);
+            const title = duplicate ? '' : briefTitleOf(topic.title, 48);
+            const digestText = label === '' ? '' : `（${briefTitleOf(label, 48)}）`;
+            const body = `${title}${digestText}${conflict}`;
+            if (body !== '') summary.push(body);
+        }
+        if (summary.length > 0) {
+            lines.push(`主干：${summary.join('；')}`);
+        }
         const conflicted = topics.filter((topic) => topicConflicts(state, topic.id).length > 0);
         if (conflicted.length > 0) {
-            lines.push(`冲突：${conflicted.slice(0, 3).map((topic) => topic.title).join('；')}（用 contradicts 边标记，需裁决）`);
+            lines.push(`冲突：${conflicted.slice(0, 3).map((topic) => briefTitleOf(topic.title, 40)).join('；')}（用 contradicts 边标记，需裁决）`);
         }
     }
     if (otherTopics.length > 0) {
-        const shown = otherTopics.slice(0, 4).map((topic) => {
+        const shown = [];
+        for (const topic of otherTopics) {
+            const key = briefTitleKey(topic.title);
+            const duplicate = key !== '' && seenTitles.has(key);
             const label = typeof topic.digest === 'string' && topic.digest !== '' ? topic.digest : (topic.summary ?? '');
-            const owner = typeof topic.owner === 'string' && topic.owner !== '' ? ` @${topic.owner}` : '';
-            return `${clampText(topic.title, 60)}${owner}${label !== '' ? `（${clampText(label, 60)}）` : ''}`;
-        });
-        lines.push(`其他主干：${shown.join('；')}`);
+            // 角色提示类标题挤在一起时只保留 digest，避免四行都是同一句「你是…项目…」。
+            if (duplicate && label === '') continue;
+            if (key !== '') seenTitles.add(key);
+            if (duplicate) {
+                shown.push(`（${briefTitleOf(label, 48)}）`);
+            } else {
+                const owner = typeof topic.owner === 'string' && topic.owner !== '' ? ` @${topic.owner}` : '';
+                shown.push(`${briefTitleOf(topic.title, 48)}${owner}${label !== '' ? `（${briefTitleOf(label, 48)}）` : ''}`);
+            }
+            if (shown.length >= 4) break;
+        }
+        if (shown.length > 0) lines.push(`其他主干：${shown.join('；')}`);
     }
     const openLeaves = [];
     for (const topic of topics) {
@@ -662,23 +772,60 @@ export function renderBrief(state, options = {}) {
             openLeaves.push({ leaf, topic });
         }
     }
+    // 待办叶根仍按重要性取前 6 条；同一句标题只保留第一次出现。
     openLeaves.sort((a, b) => leafRootImportance(b.leaf) - leafRootImportance(a.leaf));
-    if (openLeaves.length > 0) {
-        lines.push(`待办叶根：${openLeaves.slice(0, 6).map(({ leaf, topic }) => `${clampText(leaf.title, 60)}（${clampText(topic.title, 40)}）`).join('；')}`);
+    const leafSeen = new Set();
+    const leafLines = [];
+    for (const { leaf, topic } of openLeaves) {
+        const key = briefTitleKey(leaf.title);
+        if (key !== '' && leafSeen.has(key)) continue;
+        if (key !== '') leafSeen.add(key);
+        leafLines.push(`${briefTitleOf(leaf.title, 48)}（${briefTitleOf(topic.title, 36)}）`);
+        if (leafLines.length >= 6) break;
     }
-    const claimable = claimableTopics(state);
-    if (claimable.length > 0) {
-        lines.push(`可认领：${claimable.slice(0, 3).map((topic) => topic.title).join('；')}`);
+    if (leafLines.length > 0) {
+        lines.push(`待办叶根：${leafLines.join('；')}`);
     }
-    const trunk = trunkFrontier(state, { limit: 3 });
+    const hasOwnerContext = [...state.nodes.values()]
+        .some((node) => isTopic(node) && typeof node.owner === 'string' && node.owner !== '');
+    if (hasOwnerContext) {
+        const activityNow = latestActivityAt(state);
+        const claimable = [];
+        for (const topic of claimableTopics(state)) {
+            if (!isRecentlyActiveTopic(state, topic, activityNow)) continue;
+            const key = briefTitleKey(topic.title);
+            if (key !== '' && seenTitles.has(key)) continue;
+            if (key !== '') seenTitles.add(key);
+            claimable.push(topic);
+            if (claimable.length >= 3) break;
+        }
+        if (claimable.length > 0) {
+            lines.push(`可认领：${claimable.map((topic) => briefTitleOf(topic.title, 48)).join('；')}`);
+        }
+    }
+    // 主干建议只针对本会话自己的 topic；没有 topic 时不拿旧目标的主干凑数。
+    const trunk = topics.length > 0
+        ? trunkFrontier(state, { limit: 6 })
+            .filter((item) => ownTopicIds.has(item.targetId))
+            .filter((item) => hasOwnerContext || item.type !== 'claim')
+            .slice(0, 3)
+        : [];
     if (trunk.length > 0) {
-        lines.push(`主干建议：${trunk.map((item) => `[${item.type}] ${item.targetId} ${clampText(item.reason, 90)}`).join('；')}`);
+        lines.push(`主干建议：${trunk.map((item) => `[${item.type}] ${item.targetId} ${clampText(item.reason, 80)}`).join('；')}`);
     }
     const frontier = computeFrontier(state, { sessionId, focusId, limit: 3 });
-    const leaf = (frontier.suggestions ?? []).slice(0, 3).map((item) => {
-        const target = item.targetId !== null && item.targetId !== undefined ? ` ${item.targetId}` : '';
-        return `[${item.type}]${target} ${clampText(item.reason, 90)}`;
-    });
+    // 只报本会话节点上的建议：旧会话的假设/死路不应主导轮首下一步。
+    const leaf = (frontier.suggestions ?? [])
+        .filter((item) => {
+            if (sessionId === null || item.nodeId === null || item.nodeId === undefined) return true;
+            const node = state.nodes.get(item.nodeId);
+            return node !== undefined && node.sessionId === sessionId;
+        })
+        .slice(0, 3)
+        .map((item) => {
+            const target = item.targetId !== null && item.targetId !== undefined ? ` ${item.targetId}` : '';
+            return `[${item.type}]${target} ${clampText(item.reason, 80)}`;
+        });
     if (leaf.length > 0) lines.push(`叶子建议：${leaf.join('；')}`);
     return fitBriefText(lines, maxChars);
 }

@@ -13,6 +13,8 @@
  * @module core/select
  */
 
+import { cleanNodeTitle, isSelfInstruction } from './quality.js';
+
 /** 分层配额（note 默认 0：折叠进轮摘要）。 */
 export const DEFAULT_THOUGHT_QUOTAS = Object.freeze({
     dead_end: 3,
@@ -44,6 +46,10 @@ const HYPOTHESIS_PATTERN = /(?:假设|假定|推测|猜测|怀疑|猜想|可能(
 const EVIDENCE_PATTERN = /(?:因为|由于|根据|依据|说明|表明|显示|观察到|数据显示|测试结果|实测|验证|对比|统计|从.{0,20}(?:看|判断))|\b(?:because|since|given|observe|note that|it follows|shows? that|evidence|measured|verified|result|output|log)\b/iu;
 const DECISION_PATTERN = /(?:决定|选择|采用|改为|改成|优先|下一步|接下来|计划|需要先|必须先|先.{0,12}再|应该|应当|必须|方案|策略|换成|改用|取舍|回退|备选)|\b(?:let's|we should|we will|choose|decide|decision|approach|plan|next step|instead|fallback|will use|prefer)\b/iu;
 const CONCLUSION_PATTERN = /(?:结论|综上|综上所述|因此|所以|最终|总的来说|总结|证明|可见)|\b(?:therefore|thus|hence|conclusion|in summary|overall|final answer|proves?)\b|,\s*so\b/iu;
+/** 推测语气：带 may/might/could 的句子首先是一条假设，不是已经成立的结论。 */
+const MODAL_HEDGE_PATTERN = /\b(?:may|might|could|possibly|perhaps|probably|likely|presumably)\b|(?:可能|也许|或许|大概|似乎|看起来)/iu;
+/** 强结论信号：即使句中有 modal，也仍然按结论处理（therefor/thus 等显式推导）。 */
+const STRONG_CONCLUSION_PATTERN = /(?:结论|综上|因此|所以|证明|可见|最终答案|总结)|\b(?:therefore|thus|hence|conclusion|in summary|proves?|clearly)\b/iu;
 
 /** 过程旁白开头：只描述「我要做什么」，不携带研究结论。 */
 const NARRATION_LEAD_PATTERN = /^(?:let me|let's|i'?ll|i will|i need to|i should|i'?m going to|i am going to|next i|then i|now i|i can|okay|alright|hmm+)\b/iu;
@@ -69,12 +75,16 @@ const PLAN_CONJUNCTION_PATTERN = new RegExp(
 );
 // 句首动词只有在后接宾语限定词/介词时才更像祈使句；「Test output shows…」
 // 「Read throughput dropped…」是名词主语，不能因为首词是动词就当计划句折叠。
-const ACTION_OBJECT_PATTERN = /(?:the|a|an|this|that|these|those|my|our|your|its|their|it|them|all|both|each|every|some|any|no|at|for|into|through|over|across|around|up|down|on|in|to)\b/iu;
+const ACTION_OBJECT_PATTERN = /(?:the|a|an|this|that|these|those|my|our|your|its|their|it|them|all|both|each|every|some|any|no|at|for|into|through|over|across|around|up|down|on|in|to)\b|[\w"'`.-]*[./\\][\w./\\-]+/iu;
 const PLAN_ACTION_LEAD_PATTERN = new RegExp(`^(?:${PLAN_ACTION_VERBS})\\b\\s*(?:${ACTION_OBJECT_PATTERN.source})`, 'iu');
 /** 只带指代/元信息的片段，缺少可独立阅读的命题。 */
 const META_FRAGMENT_PATTERN = /^(?:that'?s|this is|it is|was it|what about|how about|here'?s|there'?s)\b/iu;
 /** 无语义的泛化标题/句子。 */
 const GENERIC_CLAIM_PATTERN = /^(?:fine|good|ok(?:ay)?|yes|no|plan|done|next|interesting|right|sure|true|false|noted|agreed|maybe|perhaps|likely yes|probably yes)\s*[.!?]*$/iu;
+/** 纯元问题（「Is that okay?」）没有可研究的内容，只适合当 note。 */
+const GENERIC_QUESTION_PATTERN = /^(?:is|are|was|were|does|do|did|should|can|could|would)\s+(?:that|this|it|these|those)\s+(?:ok(?:ay)?|fine|right|work|matter|help|make sense)\b[?.!]*$/iu;
+/** 时间戳/括号片段：没有字母，或只由数字与标点组成。 */
+const TITLE_FRAGMENT_PATTERN = /^[\d\s:：–—\-()（）[\]{}.,，。;；/\\]+$/u;
 // 只折叠「Likely yes.」这类纯确认；「Likely yes, the cache is cold…」带有解释，仍是命题。
 const HEDGE_CONFIRMATION_PATTERN = /^(?:likely|probably|maybe|perhaps)?\s*yes\s*[.!?]*$/iu;
 /** 行动指令（Look/Check/Read/Add...）不是疑问句。 */
@@ -143,6 +153,8 @@ export function isQuestionText(text) {
 export function isProcessNarration(text) {
     const value = String(text ?? '').trim();
     if (value === '') return true;
+    // 先挡自我指令/过程旁白（Read the…/Let me…/Final answer…），但不误伤观察句。
+    if (isSelfInstruction(value)) return true;
     const lead = firstSentence(value);
     const processLead = NARRATION_LEAD_PATTERN.test(lead) || NARRATION_LEAD_CJK_PATTERN.test(lead);
     if (!processLead) return false;
@@ -164,6 +176,7 @@ function claimQualityGate(value, kind, title, labeled) {
     const text = String(value ?? '').trim();
     const titleValue = String(title ?? '').trim();
     if (text === '' || titleValue === '') return 'empty';
+    if (!/[A-Za-z\u4e00-\u9fff]/u.test(titleValue) || TITLE_FRAGMENT_PATTERN.test(titleValue)) return 'fragment';
     if (GENERIC_CLAIM_PATTERN.test(titleValue) || GENERIC_CLAIM_PATTERN.test(text)) return 'generic';
     if (HEDGE_CONFIRMATION_PATTERN.test(text)) return 'generic';
 
@@ -171,14 +184,17 @@ function claimQualityGate(value, kind, title, labeled) {
         if (!isQuestionText(text)) return 'not-question';
         if (ACTION_INSTRUCTION_PATTERN.test(text)) return 'action-instruction';
         if (/^(?:what|how) about\b/iu.test(text)) return 'vague-question';
+        if (GENERIC_QUESTION_PATTERN.test(text)) return 'generic-question';
         if (titleValue.length < 6) return 'short';
         return null;
     }
 
     // plan/action 句：即使含 maybe/should/need，也不是研究命题。
     if (PLAN_ACTION_LEAD_PATTERN.test(text) || PLAN_LEAD_PATTERN.test(text)
-        || PLAN_CONJUNCTION_PATTERN.test(text)) return 'plan';
+        || PLAN_CONJUNCTION_PATTERN.test(text) || PLAN_ACTION_LEAD_PATTERN.test(titleValue)) return 'plan';
     if (META_FRAGMENT_PATTERN.test(text) && !isQuestionText(text)) return 'meta-fragment';
+    // 显式标签（假设：/证据：）代表作者意图，不按过程旁白折叠。
+    if (!labeled && isSelfInstruction(text)) return 'self-instruction';
 
     if (kind === 'hypothesis') {
         if (HYPOTHESIS_PLAN_LEAD_PATTERN.test(text)) return 'plan';
@@ -259,6 +275,12 @@ export function classifyClaim(text, options = {}) {
     };
     for (const kind of labeledKinds) {
         scores[kind] = (scores[kind] ?? 0) + KIND_LABEL_WEIGHT;
+    }
+    // 「... may have been ..., so ...」是推测带来的结论，仍应算假设；
+    // 只有 therefore/thus/结论 这类显式收敛信号才保留 conclusion。
+    if (MODAL_HEDGE_PATTERN.test(value) && !STRONG_CONCLUSION_PATTERN.test(value)) {
+        scores.conclusion = Math.max(0, scores.conclusion - 1.6);
+        scores.hypothesis += 0.8;
     }
     const ranked = KIND_ORDER
         .map((kind) => ({ kind, score: scores[kind] ?? 0 }))
@@ -368,9 +390,9 @@ function cleanTitle(text, max) {
     if (isMath) {
         cleaned = cleaned.replace(/\\[a-zA-Z]+/gu, ' ').replace(/[{}$^]/gu, ' ').replace(/\s+/gu, ' ').trim();
     }
-    if (cleaned === '') return '想法';
-    const capitalized = /^[a-z]/u.test(cleaned) ? `${cleaned[0].toUpperCase()}${cleaned.slice(1)}` : cleaned;
-    return capitalized.length > max ? `${capitalized.slice(0, Math.max(0, max - 1))}…` : capitalized;
+    // 统一交给 quality：剥连接词、优先冒号左侧、按词边界截断、首字母大写。
+    const refined = cleanNodeTitle(cleaned, max);
+    return refined === '' ? '想法' : refined;
 }
 
 // ───────────────────────── 近似去重 ─────────────────────────

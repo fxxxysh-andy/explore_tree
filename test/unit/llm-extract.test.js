@@ -55,6 +55,118 @@ test('LLM 辅助：轮末异步补 claim，父节点与指纹去重生效', asyn
     assert.ok(after.every((node) => node.hits >= 2));
 });
 
+test('语义主路径：模型决定目标/主题/节点/父子/关系，确定性规则不再另起主题', async (t) => {
+    const store = make(t);
+    const calls = { goal: 0, turn: 0 };
+    const extractor = new ResearchExtractor({
+        store,
+        config: { llm: { enabled: true, primary: true }, autoSeedTopic: true, topicSeedMinClaims: 1 },
+        logger: { warn: () => {}, error: () => {} },
+        semanticGoal: async (payload) => {
+            calls.goal += 1;
+            assert.deepEqual(payload.goals, []);
+            return { title: '语义目标：前缀稳定性', summary: '确认工具面与提示段不变' };
+        },
+        semanticTurn: async (payload) => {
+            calls.turn += 1;
+            assert.equal(payload.goal.title, '语义目标：前缀稳定性');
+            assert.ok(payload.intent.includes('前缀'));
+            return {
+                topic: { title: '前缀稳定性', summary: '工具面与提示段保持不变', digest: '已定位到工具面' },
+                claims: [
+                    { tempId: 'c1', kind: 'hypothesis', title: '工具面变化会破坏前缀', summary: '对比两次快照', parent: 'topic', status: 'open' },
+                    { tempId: 'c2', kind: 'evidence', title: '快照字节一致', summary: '前后 diff 为空', parent: 'c1', status: 'done' },
+                ],
+                links: [{ from: 'c2', to: 'c1', kind: 'supports' }],
+            };
+        },
+    });
+    await extractor.handle({ type: 'user.message', sessionId: 'semantic-1', text: '继续研究缓存前缀稳定性' });
+    await extractor.handle({ type: 'turn.start', sessionId: 'semantic-1', turn: 1 });
+    await extractor.handle({
+        type: 'assistant.reasoning',
+        sessionId: 'semantic-1',
+        turn: 1,
+        text: '假设：固定配额会让结论被旁白挤掉。真实问题在第二轮才出现。',
+    });
+    await extractor.handle({ type: 'turn.end', sessionId: 'semantic-1', turn: 1 });
+    await extractor.settleLlm();
+
+    assert.equal(calls.goal, 1);
+    assert.equal(calls.turn, 1);
+    const nodes = [...store.state.nodes.values()];
+    const goal = nodes.find((node) => node.kind === 'goal');
+    const topic = nodes.find((node) => node.kind === 'topic');
+    const hypothesis = nodes.find((node) => node.kind === 'hypothesis');
+    const evidence = nodes.find((node) => node.kind === 'evidence');
+    assert.equal(goal.title, '语义目标：前缀稳定性');
+    assert.equal(topic.title, '前缀稳定性');
+    assert.equal(topic.parentId, goal.id);
+    assert.equal(topic.digest, '已定位到工具面');
+    assert.equal(topic.digestSource, 'llm');
+    assert.equal(hypothesis.parentId, topic.id);
+    assert.equal(evidence.parentId, hypothesis.id);
+    assert.ok(store.state.nodes.size <= 6, '不再由确定性规则补建额外主题/节点');
+    assert.ok(store.state.edges.some((edge) => edge.kind === 'supports'
+        && edge.from === evidence.id && edge.to === hypothesis.id));
+});
+
+test('语义主路径失败时回退确定性提取', async (t) => {
+    const store = make(t);
+    let calls = 0;
+    const extractor = new ResearchExtractor({
+        store,
+        config: { llm: { enabled: true, primary: true }, autoSeedTopic: false },
+        logger: { warn: () => {}, error: () => {} },
+        semanticGoal: async () => ({ title: '回退目标' }),
+        semanticTurn: async () => {
+            calls += 1;
+            return null;
+        },
+    });
+    await extractor.handle({ type: 'user.message', sessionId: 'semantic-fallback', text: '研究语义计划失败后的兜底逻辑' });
+    await extractor.handle({ type: 'turn.start', sessionId: 'semantic-fallback', turn: 1 });
+    await extractor.handle({
+        type: 'assistant.reasoning',
+        sessionId: 'semantic-fallback',
+        turn: 1,
+        text: '假设：模型返回空计划时仍应保留确定性提取出的关键假设。',
+    });
+    await extractor.handle({ type: 'turn.end', sessionId: 'semantic-fallback', turn: 1 });
+    await extractor.settleLlm();
+    assert.equal(calls, 1);
+    const nodes = [...store.state.nodes.values()];
+    assert.ok(nodes.some((node) => node.kind === 'hypothesis' && node.title.includes('模型返回空计划')));
+});
+
+test('语义 planner 已注入但 llm.enabled=false：不调用模型，确定性提取照常工作', async (t) => {
+    const store = make(t);
+    let calls = 0;
+    const extractor = new ResearchExtractor({
+        store,
+        logger: { warn: () => {}, error: () => {} },
+        semanticGoal: async () => {
+            calls += 1;
+            return null;
+        },
+        semanticTurn: async () => {
+            calls += 1;
+            return null;
+        },
+    });
+    await extractor.handle({ type: 'user.message', sessionId: 'semantic-off', text: '研究未开启模型时的默认提取路径' });
+    await extractor.handle({ type: 'turn.start', sessionId: 'semantic-off', turn: 1 });
+    await extractor.handle({
+        type: 'assistant.reasoning',
+        sessionId: 'semantic-off',
+        turn: 1,
+        text: '假设：未显式开启时，模型注入不应改变确定性提取的落点。',
+    });
+    await extractor.handle({ type: 'turn.end', sessionId: 'semantic-off', turn: 1 });
+    assert.equal(calls, 0);
+    assert.ok([...store.state.nodes.values()].some((node) => node.kind === 'hypothesis'));
+});
+
 test('LLM 辅助默认关闭：不调用也不建 llm 节点', async (t) => {
     const store = make(t);
     let calls = 0;

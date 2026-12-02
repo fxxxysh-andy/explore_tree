@@ -344,6 +344,25 @@ export function translateSessionEvent(session, event, runtime) {
             }
             break;
         }
+        case 'subagent/descriptor': {
+            // 子代理会话的第一个事件：label 是宿主给这个子任务起的短标题
+            // （如「加固 graph.lock 瞬时错误重试，补测试」），比首条角色提示更适合当 goal/topic 标题。
+            const label = typeof data.label === 'string' ? data.label.trim() : '';
+            if (label !== '') {
+                out.push({
+                    type: 'session.subagent',
+                    sessionId,
+                    turn: runtime.turn,
+                    label: clip(label, 200),
+                    mode: typeof data.mode === 'string' ? data.mode : undefined,
+                    provider: typeof data.agentProvider === 'string'
+                        ? data.agentProvider
+                        : (typeof data.provider === 'string' ? data.provider : undefined),
+                    seq,
+                });
+            }
+            break;
+        }
         case 'turn/end': {
             const reason = data.reason ?? {};
             const kind = typeof reason === 'string' ? reason : reason.kind;

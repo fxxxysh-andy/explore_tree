@@ -11,7 +11,9 @@ import {
     isActionableOpenNode,
     isReasoningNoiseText,
     isSubstantiveHypothesisText,
+    planLegacyNoiseCleanup,
     planOpenCleanup,
+    QUALITY_NOISE_TAG,
 } from '../../src/core/hygiene.js';
 
 const NOW = '2026-11-02T00:00:00.000Z';
@@ -266,4 +268,42 @@ test('planOpenCleanup：主题叶根超宽时只隐藏已完成/已放弃叶根�
     assert.ok(!hidden.some((change) => change.id === openLeaf.id), 'open 叶根不应被隐藏');
     assert.ok(!hidden.some((change) => change.id === humanLeaf.id), '人工完成项不应因宽度被隐藏');
     for (const change of hidden) assert.ok(change.tags.includes('archived'));
+});
+
+test('planLegacyNoiseCleanup：归档纯自我指令的自动叶节点，保留 key/open/有子/人工', () => {
+    const state = createGraphState({ workspaceRoot: '/tmp/hygiene-legacy-noise', now: NOW });
+    const goal = addNode(state, { kind: 'goal', title: '旧图清理', now: NOW });
+    const junk = addNode(state, {
+        kind: 'conclusion', parentId: goal.id, title: 'Final answer', summary: 'Final answer.', status: 'done', origin: 'auto', now: NOW,
+    });
+    const junkNote = addNode(state, {
+        kind: 'note', parentId: goal.id, title: 'Let me write CHANGELOG 0.2.0.', summary: 'Let me write CHANGELOG 0.2.0.', status: 'done', origin: 'auto', now: NOW,
+    });
+    const keyed = addNode(state, {
+        kind: 'note', parentId: goal.id, title: 'Read the memory and key files', summary: 'Read the memory and key files.', status: 'done', origin: 'auto', tags: ['key'], now: NOW,
+    });
+    const open = addNode(state, {
+        kind: 'hypothesis', parentId: goal.id, title: 'Read lib/types/client.d.ts', summary: 'Let me find the type file.', status: 'open', origin: 'auto', now: NOW,
+    });
+    const withChild = addNode(state, {
+        kind: 'conclusion', parentId: goal.id, title: 'Run npm test', summary: 'Run npm test.', status: 'done', origin: 'auto', now: NOW,
+    });
+    addNode(state, { kind: 'evidence', parentId: withChild.id, title: '243 tests pass', origin: 'auto', now: NOW });
+    const human = addNode(state, {
+        kind: 'conclusion', parentId: goal.id, title: 'Final answer', summary: 'Final answer.', status: 'done', origin: 'model', now: NOW,
+    });
+    const long = addNode(state, {
+        kind: 'note', parentId: goal.id, title: 'Inspect the live graph', summary: `Inspect ${'the live graph and serialization details '.repeat(10)}`, status: 'done', origin: 'auto', now: NOW,
+    });
+    const plan = planLegacyNoiseCleanup(state);
+    assert.deepEqual(plan.changes.map((change) => change.id), [junk.id, junkNote.id]);
+    assert.equal(plan.stats.hidden, 2);
+    for (const change of plan.changes) {
+        assert.ok(change.tags.includes('archived'));
+        assert.ok(change.tags.includes(AUTO_CURATED_TAG));
+        assert.ok(change.tags.includes(QUALITY_NOISE_TAG));
+    }
+    for (const id of [keyed.id, open.id, withChild.id, human.id, long.id]) {
+        assert.ok(!plan.changes.some((change) => change.id === id), id);
+    }
 });

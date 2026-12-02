@@ -142,6 +142,37 @@ test('computeWalk：主题超宽给出 TOPIC_WIDE 与 split 建议（焦点在�
     assert.match(split.reason, /直接子节点 \d+/);
 });
 
+test('computeWalk：宽而互不相连的同层给出 CHILDREN_UNCOUPLED 与 couple/synthesize', () => {
+    const { graph, topic, question, other } = buildTopicTree();
+    for (let index = 0; index < 6; index += 1) {
+        addNode(graph, {
+            parentId: topic.id,
+            kind: 'question',
+            title: `并列问题 ${index}`,
+            status: 'open',
+        }, { now: NOW });
+    }
+    const wide = computeWalk(graph, { focusId: topic.id, limit: 6 });
+    assert.equal(wide.stats.width, 8);
+    assert.equal(wide.stats.layerRelations, 0);
+    assert.equal(wide.stats.uncoupled, true);
+    assert.ok(wide.gaps.some((gap) => gap.code === 'CHILDREN_UNCOUPLED'));
+    assert.ok(wide.gaps.some((gap) => gap.code === 'NODE_WIDE'));
+    const couple = wide.suggestions.find((item) => item.type === 'couple');
+    assert.ok(couple, '应建议先连关系');
+    assert.match(couple.command, /explore_tree_record link from=n\d+ to=n\d+ edgeKind=supports/);
+    assert.ok(wide.suggestions.some((item) => item.type === 'synthesize'), '应建议把同层综合到上一层');
+    assert.match(renderWalk(wide), /⚠ 并列宽度 8 · 层内关系 0/);
+
+    linkNodes(graph, question.id, other.id, 'refines');
+    const coupled = computeWalk(graph, { focusId: topic.id, limit: 6 });
+    assert.equal(coupled.stats.layerRelations, 1);
+    assert.equal(coupled.stats.uncoupled, false);
+    assert.ok(!coupled.gaps.some((gap) => gap.code === 'CHILDREN_UNCOUPLED'));
+    assert.ok(!coupled.suggestions.some((item) => item.type === 'couple'));
+    assert.match(renderWalk(coupled), /并列宽度 8 · 层内关系 1/);
+});
+
 test('computeWalk：空图给出 seed，且不抛错', () => {
     const result = computeWalk(state(), {});
     assert.equal(result.focus, null);

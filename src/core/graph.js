@@ -322,7 +322,7 @@ function nextSiblingOrder(state, parentId) {
  * @param {object} state
  * @param {string} id
  * @param {object} patch
- * @param {{now?: string}} [opts]
+ * @param {{now?: string, preserveUpdatedAt?: boolean}} [opts]
  * @returns {object} node
  */
 export function updateNode(state, id, patch, opts = {}) {
@@ -406,7 +406,7 @@ export function updateNode(state, id, patch, opts = {}) {
     if (opts.actor !== undefined && opts.actor !== null && opts.actor !== '') {
         node.updatedBy = normalizeActor(opts.actor);
     }
-    node.updatedAt = now;
+    if (opts.preserveUpdatedAt !== true) node.updatedAt = now;
     touch(state, now);
     return node;
 }
@@ -534,6 +534,10 @@ export function ensureRevision(state, id, expectedRevision) {
 /**
  * 移动节点到新父节点（或根）。禁止把节点移到自己的子树里。
  *
+ * @param {object} state
+ * @param {string} id
+ * @param {string|null} newParentId
+ * @param {{now?: string, preserveUpdatedAt?: boolean, actor?: string}} [opts]
  * @returns {object} node
  */
 export function moveNode(state, id, newParentId, opts = {}) {
@@ -556,7 +560,7 @@ export function moveNode(state, id, newParentId, opts = {}) {
     else state.roots.delete(id);
     indexChildrenAdd(state, target, id);
     node.order = nextSiblingOrder(state, target);
-    node.updatedAt = now;
+    if (opts.preserveUpdatedAt !== true) node.updatedAt = now;
     node.nodeVersion += 1;
     const actor = normalizeActor(opts.actor);
     if (actor !== null) node.updatedBy = actor;

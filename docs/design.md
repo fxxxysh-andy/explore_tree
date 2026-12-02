@@ -15,8 +15,8 @@
    也给人和模型看「当前研究到哪了、哪些还没验证、哪些路已经死了」。
 3. **树为核心**：`parentId` 构成唯一树；跨分支关系（支持/反驳/细化/依赖/替代/重复）是附加边。
 4. **DSH 内可视化**：浏览器插件把树画出来（节点详情、状态、frontier、自动刷新）。
-5. **自动产生，不干扰主对话**：从会话事件旁路确定性提取；可选后台 LLM 辅助为预留能力；
-   任何提取都不写入主对话、不触发主对话。
+5. **自动产生，不干扰主对话**：从会话事件旁路提取；默认确定性规则，显式开启后由
+   语义 LLM 接管建树（目标/主题/节点/父子/关系）；任何提取都不写入主对话、不触发主对话。
 6. **前缀稳定**：研究图变化不改变任何已存在请求前缀（系统提示段静态、工具面固定、
    动态内容只进工具返回值；不往历史消息里插东西）。
 7. **引导探索又防止瞎探索**：`frontier` 给出「验证已有结论 / 开辟新假设 / 回溯死路 /
@@ -31,7 +31,7 @@
 - 不改写/裁剪主对话，不做上下文压缩，不替换任何宿主消息投影。
 - 不做知识图谱通用推理；树是研究过程记录，不是事实数据库。
 - 可视化不引入第三方图库：纯 SVG + React 手写布局（v0.18 起支持缩放与拖动平移，只读浏览）。
-- 后台 LLM 辅助提取：默认关闭，显式配置 `llm.provider`/`llm.model` 后在轮末异步补节点（v0.12）；确定性提取始终是主路径，LLM 只做语义补充。
+- 语义 LLM 主路径：默认关闭；显式 `llm.enabled=true` 且配置路由后，模型负责目标判定与轮末建树（v0.34），失败回退确定性提取；`llm.primary=false` 可回到 v0.12 的轮末补 claim。
 
 ## 2. 需求映射
 
@@ -314,21 +314,33 @@ Fine/Plan/好的/完成 等泛化标题。
 `selectClaims` 现在保留候选的 `block`；`block` 是轮级段号（`runtime.claimBlock`，轮首重置），
 跨 `assistant.reasoning` 事件延续，`#claimParentId` 的「同段紧邻」判断因此不会把不同事件误当相邻。
 
-### 6.3 可选 LLM 辅助（v0.12，默认关闭）
+### 6.3 语义 LLM 主路径（v0.34，默认关闭）
 
-`config.llm.enabled=false`。开启且 `provider`/`model` 成对配置时，提取器在轮末把
-「用户意图 + 本轮已提取节点 + 推理摘录（头 70% + 尾 30%，≤`maxInputChars`）」交给宿主
-`ctx.llm`，要求严格 JSON：`{"claims":[{kind,title,summary,parentId}]}`。
+`config.llm.enabled=false` 是显式总开关；`llm.primary=true`（默认）时，语义模型接管建树。
+路由优先取 `llm.provider`/`llm.model`，未配置时回落到「AI 解析」设置页保存的 provider/model。
+插件不 import DSH 包，只依赖注入的 `ctx.llm`（`prepareCall` + `stream`）。
 
-- 调用：`ctx.llm.prepareCall({provider,model,maxTokens})` + `call.stream({...config,messages,system,purpose:'explore-tree-extract'})`；
-  插件不 import DSH 包（link 安装的独立包只依赖注入进来的服务对象）；
-- 时序：轮末异步，不阻塞事件摄取；任务登记在 `llmJobs`，超时 `timeoutMs`，失败只记日志；
-- 校验：解析容错代码块/前后缀；kind 白名单（hypothesis/evidence/decision/conclusion/dead_end/question），
-  parentId 必须指向本轮已有节点或 step；
-- 落库：仍走 `#addOrHit`（指纹 `auto:llm` 去重），tags 带 `llm` + kind，UI 显示 `AI`；
-  不覆盖确定性节点，不写主会话。
-- digest（`llm.digest=true`，默认关）：轮末把 topic 的直接子节点标题/摘要交给模型重写 digest
-  （≤120 字）；失败保留模板摘要，`digestSource=human` 不覆盖。
+- **目标判定**：新会话首条实质消息先交给模型，返回 `{"goalId":"n123"}` 复用旧目标，
+  或 `{"title":"…","summary":"…"}` 新建；短接续、角色提示、模板句仍由确定性规则直接跳过。
+  模型不可用/失败时回退 `#resolveGoal` 的词面相似度。
+- **轮末计划**：`#runSemanticPlan` 汇总本轮意图、推理、回答、同 goal 的主题（≤16）与
+  claim 节点（≤60）、工具失败，调用 `planTurnWithLlm`；模型返回
+  `{"topic":{"id":"n…"}|{"title","summary","digest"}|null,
+    "claims":[{"tempId","kind","title","summary","parent","status"}],
+    "links":[{"from","to","kind"}]}`。
+  kind 限 hypothesis/evidence/decision/conclusion/dead_end/question；parent 只能是
+  `topic`/`step`/已有节点 id/本轮更早 tempId；edge kind 限 supports/contradicts/refines/
+  depends/related/continues。
+- **落库**：topic 复用或新建并写 `digestSource=llm`；claims 两遍写入（先建节点、再 move 父子），
+  指纹 `auto:semantic` 去重，tags 带 `llm/semantic`；links 校验端点后 `store.link`。
+  `runtime.claimNodes`/`thoughtCount` 回填，供后续轮次与简报使用。
+- **回退**：模型返回 null、超时、解析失败或落库失败时 `#runSemanticPlan` 返回 false，
+  轮末走 `#flushClaims` 与结论识别；只有成功落库才跳过确定性 `#maybeSeedTopic` 与旧版
+  `#scheduleLlmExtract`，避免模型与规则同时建树。
+- **预算**：`llm.planMaxNodes`（默认 12，1–40）限制每轮 claims；`llm.maxInputChars`/
+  `timeoutMs`/`maxOutputTokens` 控制提示与调用。
+- **旧版旁路**：`llm.primary=false` 时保留 v0.12 的轮末补 claim（`#applyLlmClaims`），
+  `llm.digest=true` 仍可单独重写 topic digest。
 
 ### 6.4 多 agent 协作（v0.16，P5 写安全 v0.19）
 
@@ -453,6 +465,20 @@ Fine/Plan/好的/完成 等泛化标题。
      概览页 AI 面板手动触发、引用节点可定位；设置页改卡片两列 + 滑动开关 + AI 全宽卡；
      研究脉搏 tooltip 改显式深色并贴 hover 点；轮首简报上限 400→1200 字符（`briefMaxChars`，
      按分句预算截断，增量含摘要与下一步）；关系 tag 不再竖排。229 项单测。
+   - **v0.32.0**：模型配置可写。新增 `src/host/analysis-config.js`：`sanitizeAnalysisOverride` /
+     `mergeAnalysisSettings` 把本地路由与预算合并为「本地覆盖 > analysis.* > llm.*」，
+     `writeAnalysisOverride` 原子写 `$DSH_HOME/explore-tree/analysis.json`（不含密钥）；
+     `GET/POST /explore-tree/analysis-config`、`POST /explore-tree/analysis-test` 与
+     `POST /explore-tree/analysis-cache`。设置页 AI 卡改为真实路由选择（providers/models 来自宿主
+     `listProviders()` / `listModels()`）与预算编辑，含保存/测试/恢复继承/清缓存；概览 AI 面板显示
+     路由来源并可复制 Markdown。234 项单测。
+   - **v0.33.0**：修复模型配置保存。`analysisOverridePath` 不再依赖 `$DSH_HOME`，
+     按「显式 home > $DSH_HOME > `~/.dsh`」解析（与宿主 dsh-home-paths 一致），
+     缺少环境变量时保存/测试连接/清缓存不再 500 `home_unavailable`。新增
+     `src/core/quality.js`（旁白前缀剥离、边界截断、标题/摘要去重、自我指令识别），
+     select/extract 全 kind 过滤过程旁白并修模态句误判结论；前端补骨架树、
+     新节点光圈/角标/枝干生长与生成进度条，修复 `freshIds` 未接线导致动画从未生效；
+     旧图用 `planLegacyNoiseCleanup` 一次性归档纯自我指令叶节点（只加标签、不删节点）。244 项单测。
   - 未做：多 agent 对照实验（H4 协议已预注册）；自动提取仍不启用租约写域（只做归属，不阻断）。
 
 ### 6.5 归档与摘要版本（v0.17）
@@ -542,22 +568,35 @@ Fine/Plan/好的/完成 等泛化标题。
     研究树刷新时新增节点带 12 秒 `freshIds` 脉冲，选中路径连线为流动虚线。CSS 全量重写但沿用旧类名，
     dashboard 行用新增的 `.et-dash-row`（避免覆盖详情栏的 `.et-row`）。
     概览 AI（v0.31）：KPI 后是手动触发的「AI 解析」面板，`AnalysisPanel` 读
-    `GET /explore-tree/analyze` 的配置/缓存，点击后 `POST`（`force=1` 重新解析）；服务端
+    `GET /explore-tree/analyze` 的配置/缓存，点击后 `POST`（`force=1` 重新解析）；头部显示
+    provider/model 与来源（v0.32），结果可复制 Markdown；服务端
     `buildAnalysisInput` 压图、`buildAnalysisPrompt` 要求严格 JSON、`parseAnalysisResponse`
     容错并过滤未知 `nodeIds`；缓存按工作区 10 分钟、并发复用 inflight。输入不含 reasoning 原文，
     结果只进面板与内存缓存，不写图。
   - 设置页「研究轨迹」分区（`settings.section`，id `explore-tree`，order 518）：v0.31 起为卡片式两列，
     显示组 `autoRefresh` `compact` `showOutline` `showInspector` `showAnalysis`，过滤组 `hideActions`
     `hideArtifacts` `hideNotes` `onlyOpen` `onlySession`；开关为隐藏 checkbox + 轨道滑块，
-    「AI 解析」全宽卡显示模型路由与 `maxInputChars`；偏好存 `localStorage` 的 `explore-tree.prefs.v1`，
-    面板与设置页通过订阅实时同步，其他标签页改动由 `storage` 事件跟进；「恢复默认」只重置偏好、不碰图数据。
+    偏好存 `localStorage` 的 `explore-tree.prefs.v1`，面板与设置页通过订阅实时同步，其他标签页改动由
+    `storage` 事件跟进；「恢复默认」只重置偏好、不碰图数据。
+    「AI 解析」全宽卡（v0.32）：展示当前生效路由与来源，provider/model 从宿主路由列表选择（模型未上报
+    时手输），四个预算输入；保存写 `$DSH_HOME/explore-tree/analysis.json`，另有测试连接、恢复继承
+    （删除覆盖文件）与清空当前工作区解析缓存；`analysis.enabled` 仍只由 profile 控制。
 - 详情栏长摘要默认折叠为「摘要 + 展开全文 · N 字」；LLM 节点卡片带 `AI` 标记。
 - 左：**大纲**（目标 + 每轮标题与子树计数，点击定位，可在设置页关闭）。中：自上而下的**卡片树**（父卡在上、
     子卡在下，贝塞尔连线，选中路径高亮；卡片含 kind 徽标、标题、摘要、状态、**子树统计**与折叠按钮）。
-    布局按「打包行」放置：同一父节点的子卡超出一行宽度（约 920px）即换行堆叠，父卡居中于子块，
-    多个根纵向堆叠，避免宽树被拉成几屏宽；`transform:scale` 实现缩放 + 外层横纵滚动；未手动缩放时
-    按画布宽度自动适应；缩放锚点按操作来源取：工具栏围绕视口中心、`fitWidth` 取左上角、
+    布局按「自适应打包行」放置：换行宽度从 920px 起按 1.25 倍搜索，取整棵树宽高比最接近 1.6
+    的一版；根节点的主题可以并排，深层每个父节点每行最多 4 张卡，父卡居中于子块，多个根仍纵向堆叠。
+    这样并列主题不会纵向堆成一条长链，也避免无意义地拉成十几屏宽；只改视觉换行，不改 parentId/关系边。
+    `transform:scale` 实现缩放 + 外层横纵滚动；
+    未手动缩放且整树能放进画布时按宽度适配（下限 0.62），放不下时以 0.86 的局部可读比例打开；
+    缩放锚点按操作来源取：工具栏围绕视口中心、`fitWidth` 取左上角、
     `Ctrl/⌘+滚轮` 取指针位置，缩放后按比例回填 `scrollLeft/scrollTop`，内容不跳。
+  - 局部/整体（v0.34）：大纲顶部 208×138 缩略图（全树矩形 + 当前视口框，点击按比例跳转）；
+    画布上方粘性面包屑（路径、`本节点 M 子 · 层内关系 R`、层内 0 关系标 ⚠、展开全部/收拢并列/定位/全图）；
+    宽分支背景带标 `并列 N · 显示 M · 未耦合 ⚠`。门控每父最多展开 10 个（紧凑 6 个）直接子节点，
+    优先级为第一个 topic/主干入口 → 主题/结论/决策 → 同档最近更新，选中/命中/新增连同祖先强制保留，
+    其余折成隐藏节点 id 为 `__more__:<parentId>` 的「＋N 个并列分支」合成卡。卡片标题 3 行、摘要 2 行，
+    常规 280×148、紧凑 204×92。
     指针拖动平移用 pointer events + `scrollLeft/scrollTop`（4px 阈值后才算拖动，拖动后抑制一次 click，
     避免误选中卡片；中键拖动同样可用）；选中卡用自算 `scrollLeft/scrollTop` 定位，不再调用
     `scrollIntoView`，避免把整页一起滚动；子节点超过 8 个默认折叠。
@@ -571,7 +610,7 @@ Fine/Plan/好的/完成 等泛化标题。
 - 默认隐藏 `action` 节点（旧图里有几百个）；旧图 `note`（P0/P1 前的 process 旁白）也默认折叠，
   可在设置页取消「隐藏笔记」。可见子节点就近挂到未隐藏祖先，不破坏树形。
 - 首帧在数据到达前显示「正在读取研究图…」；画布对空数据防御，不因瞬时无快照而崩溃。
-  布局契约沿用 `docs/research/client-api.md` §5.3（页签不自建纵向滚动容器）。
+  页签不自建纵向滚动容器，滚动交给宿主布局。
 - 数据：`GET /explore-tree/workspaces` + `GET /explore-tree/snapshot?workspace=…`，
   打开时 3s 轮询；当前工作区优先会话 cwd（`props.sessionId` + `useSessions`），
   其次 `localStorage['explore-tree.workspace.<sessionId>']`，最后第一个已知工作区。
@@ -597,20 +636,24 @@ limit?（1..20）  depth?（tree/subtree 层数 1..8，默认 3）  —— 返�
 默认 `overview`：目标 + 焦点 + 两层大纲 + 活跃节点 + 前 3 条 frontier 建议 + 可用 action 提示，
 控制在 ~1500 token 内；**指定会话时只汇总该会话的节点**（树跨会话共享，避免把别的会话历史重贴一遍），
 目标标题截到 60 字。`find` 搜标题/摘要/标签/引用，标题命中优先，摘要命中附 80 字片段。
-`explore_tree` 自身调用不记图（再避免反馈环）。`walk` 沿焦点子树给下一步与 add 模板；`team` 合并
+`explore_tree` 自身调用不记图（再避免反馈环）。`walk` 沿焦点子树给下一步与 add 模板；显式 `id`/`focus` 会同时把会话 `activeNodeId` 移到该节点，使下一步 `add` 落在同一分支；`team` 合并
 树侧租约（mine/others/unowned/expired/claimable/conflicts）与真实 Agent Teams 成员/任务，两者都只读且返回紧凑文本。
 
 ### `explore_tree_record`（显式记录）
 
 ```
 action: add|update|move|link|close|reopen|merge|promote|assign|handoff|digest|archive|rollback
-id?  parentId?（add 省略=当前焦点，''=根）  kind?  title?  summary?  status?  confidence?
+id?  parentId?（add 省略=当前焦点，''=根；焦点是 step/action/artifact/note 时自动上提到最近 topic/goal）
+kind?  title?  summary?  status?  confidence?  allowWide?（仅明确批量导入）
 tags?  refs?  closeReason?  resolutionBy?  from?  to?  edgeKind?  note?  dropId?  reason?  owner?  leaseUntil?  toActor?  digest?
-children?（add 时一次建一层子节点，≤20）
+children?（add 时一次建一层子节点，≤20；未传 allowWide 时仍受新建节点自身上限约束）
 ```
 
 - `add`：模型显式登记目标/假设/结论/死路/决策（语义判断优先于自动提取）；`children` 让「建父 + 挂子」
-  一次往返完成，返回 `{id, children:[{id,kind,title}]}` 便于继续挂更深的层级。
+  一次往返完成，返回 `{id, children:[{id,kind,title}]}` 便于继续挂更深的层级。父节点直接子达到上限
+  （goal 12 / topic 10 / 其余 8）返回 `PARENT_TOO_WIDE`（goal/topic 下新增 topic 例外，作为拆题恢复路径），一次 `children` 超过新节点上限返回
+  `BATCH_TOO_WIDE`；两者都要求先综合/拆题/连边，`allowWide:true` 只用于明确批量导入。
+  `walk` 对 ≥5 直接子且层内 0 关系给 `CHILDREN_UNCOUPLED`，≥8 直接子给 `NODE_WIDE`。
 - `update`：只改传入字段；`move`：改父节点（禁成环）。
 - `close`：done（P1 同时写 closeReason/resolutionBy；question/hypothesis 必须显式 solved|dead_end；
   其他 kind 默认 goal/topic→solved、step/action→completed、记录类→recorded、dead_end→dead_end；resolutionBy 默认 human）；

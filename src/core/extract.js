@@ -34,6 +34,7 @@ import {
 } from './graph.js';
 import { isReasoningNoiseText } from './hygiene.js';
 import { clampText, defaultCloseReasonFor, isLeafRootKind } from './model.js';
+import { cleanNodeSummary, cleanNodeTitle, isPlaceholderTopicTitle, isRolePromptTitle, isSelfInstruction, stripNarrationLead, truncateAtBoundary } from './quality.js';
 import { classifyClaim, isApproachKind, isQuestionText, selectClaims, similarity, splitSentences } from './select.js';
 import { digestBasisOf, topicDigest } from './trunk.js';
 
@@ -53,6 +54,15 @@ export const DEFAULT_EXTRACT_CONFIG = Object.freeze({
     maxOpenLeavesPerTopic: 9,
     /** 用户意图与 topic 的最低词面相似度；低于它视为新请求，不再塞进旧主题。 */
     topicIntentThreshold: 0.12,
+    /**
+     * 目标复用：similar（默认）时，新会话的首条实质用户消息若与已有目标相似，
+     * 直接挂到旧目标下，避免同一研究被拆成多个根；session 保持旧行为（每会话一个目标）。
+     */
+    goalMode: 'similar',
+    /** 目标复用阈值（Jaccard 词面相似）；低于它才新建目标。 */
+    goalReuseThreshold: 0.42,
+    /** 跨轮关系边每个新节点最多连几条（同目标内，词面相似从高到低）。 */
+    maxThreadLinks: 3,
     captureToolCalls: true,
     /**
      * 工具调用的记录方式：
@@ -134,9 +144,12 @@ export const DEFAULT_EXTRACT_CONFIG = Object.freeze({
     /** 可选 LLM 辅助：默认关闭，配置齐全才在轮末异步补节点。 */
     llm: Object.freeze({
         enabled: false,
+        /** true：语义模型负责建树；未注入/调用失败时回退确定性提取。 */
+        primary: true,
         provider: undefined,
         model: undefined,
         maxClaims: 6,
+        planMaxNodes: 12,
         maxInputChars: 12000,
         timeoutMs: 20000,
         maxOutputTokens: 1200,
@@ -146,6 +159,11 @@ export const DEFAULT_EXTRACT_CONFIG = Object.freeze({
 });
 
 const CONCLUSION_PATTERN = /(^|\n)\s*(?:#{1,6}\s*)?(?:结论|小结|总结|综上|因此|所以|最终答案|答案[:：]|结论[:：])/;
+/** 目标复用只接受有实质内容的首条消息：短「继续/好的」不足以判断是同一研究。 */
+const GOAL_MERGE_MIN_CHARS = 10;
+const GOAL_CONTINUATION_ONLY = /^(?:继续|继续吧|接着来|下一步|go on|continue|keep going|ok(?:ay)?|sure|yes|no|好的|可以|行|收到|明白)[\s.!?。！？]*$/iu;
+/** 子代理模板句不是研究目标，不参与跨会话复用。 */
+const GOAL_TEMPLATE_PATTERN = /^(?:工作区[:：]|你在.{0,80}的仓库工作)/u;
 /** 这些词做结论标题不承载信息，宁可折叠进轮次摘要。 */
 const GENERIC_CONCLUSION_TITLE = /^(?:fine|good|ok(?:ay)?|yes|no|done|plan|next|interesting|maybe|perhaps|likely(?: yes)?|好的|可以|行|完成|计划|下一步|结论)$/iu;
 
@@ -197,6 +215,9 @@ export class ResearchExtractor {
         this.llmExtract = typeof options.llmExtract === 'function' ? options.llmExtract : null;
         /** 可选：轮末异步 LLM 摘要（由宿主注入）。 */
         this.digestWriter = typeof options.digestWriter === 'function' ? options.digestWriter : null;
+        /** 语义建树主路径：goal 判定与轮末结构计划（由宿主注入；无路由时返回 null）。 */
+        this.semanticGoal = typeof options.semanticGoal === 'function' ? options.semanticGoal : null;
+        this.semanticTurn = typeof options.semanticTurn === 'function' ? options.semanticTurn : null;
         /** 未完成的 LLM 旁路任务（dispose / 测试用）。 */
         this.llmJobs = new Set();
         /** 回放历史期不触发 LLM（避免进入旧会话时刷一堆模型调用）。 */
@@ -216,6 +237,20 @@ export class ResearchExtractor {
     /** 宿主在 llm 服务就绪后注入摘要函数。 */
     setDigestWriter(fn) {
         this.digestWriter = typeof fn === 'function' ? fn : null;
+    }
+
+    /** 宿主在 llm 服务就绪后注入语义建树函数；传入 null 回退确定性提取。 */
+    setSemanticPlanner(fns) {
+        this.semanticGoal = typeof fns?.goal === 'function' ? fns.goal : null;
+        this.semanticTurn = typeof fns?.turn === 'function' ? fns.turn : null;
+    }
+
+    /** 语义主路径是否启用（显式开关 + 宿主已注入 + 非历史回放）。 */
+    #semanticPrimary() {
+        return this.config.llm?.enabled === true
+            && this.config.llm?.primary === true
+            && this.semanticTurn !== null
+            && this.backfilling !== true;
     }
 
     /** 等待所有 LLM 旁路任务结束（测试 / 卸载时用）。 */
@@ -267,6 +302,8 @@ export class ResearchExtractor {
                 return this.#onSessionStart(event);
             case 'user.message':
                 return this.#onUserMessage(event);
+            case 'session.subagent':
+                return this.#onSubagent(event);
             case 'turn.start':
                 return this.#onTurnStart(event);
             case 'assistant.reasoning':
@@ -310,31 +347,169 @@ export class ResearchExtractor {
         const session = this.#ensureSession(event);
         const state = this.store.state;
         const existingGoal = session.goalId !== null ? state.nodes.get(session.goalId) : undefined;
+        const subagentLabel = typeof runtime.subagentLabel === 'string' && runtime.subagentLabel !== ''
+            ? runtime.subagentLabel
+            : null;
         let goal = existingGoal;
+        let semanticTitle = null;
+        let semanticSummary = null;
+        if (goal === undefined) {
+            // 语义模型优先判定「复用旧目标 / 新建目标」；无路由或失败才走词面兜底。
+            const decision = await this.#decideGoal(text, runtime);
+            if (decision?.node !== undefined) goal = decision.node;
+            else if (typeof decision?.title === 'string' && decision.title !== '') {
+                semanticTitle = decision.title;
+                semanticSummary = decision.summary ?? '';
+            } else {
+                // 跨会话目标复用：同一研究被新会话接续时，挂回原目标而不是再长出一个根。
+                goal = (await this.#resolveGoal(text, runtime)) ?? undefined;
+            }
+        }
         if (goal === undefined) {
             goal = await this.#addNode({
                 parentId: null,
                 kind: 'goal',
-                title: titleFromText(text, this.config.maxTitleChars),
-                summary: text,
+                title: semanticTitle ?? subagentLabel ?? titleFromText(text, this.config.maxTitleChars),
+                summary: semanticSummary !== null && semanticSummary !== ''
+                    ? semanticSummary
+                    : (subagentLabel !== null ? `子代理任务：${subagentLabel}` : text),
                 status: 'active',
                 origin: 'auto',
                 sessionId: event.sessionId,
                 turn: event.turn ?? null,
-                tags: ['goal:user'],
+                tags: [subagentLabel !== null ? 'goal:subagent' : 'goal:user'],
                 refs: event.messageId !== undefined ? [{ kind: 'message', value: String(event.messageId) }] : [],
                 fingerprint: fingerprint('auto:goal', normalizeKey(text)),
             });
             await this.#setSession(event.sessionId, { goalId: goal.id, activeNodeId: goal.id });
             await this.#adoptRootSteps(event.sessionId, goal.id);
         } else {
-            // 同一会话：目标已存在，后续用户消息进入本轮 step 的摘要（不新建目标，避免图膨胀）。
-            if (existingGoal.status === 'done') await this.#updateNode(existingGoal.id, { status: 'active' });
-            await this.#setSession(event.sessionId, { activeNodeId: existingGoal.id });
-            await this.#adoptRootSteps(event.sessionId, existingGoal.id);
+            // 目标已存在（同会话或复用）：后续用户消息进入本轮 step 的摘要，不重复建目标。
+            if (goal.status === 'done') await this.#updateNode(goal.id, { status: 'active' });
+            await this.#setSession(event.sessionId, { goalId: goal.id, activeNodeId: goal.id });
+            await this.#adoptRootSteps(event.sessionId, goal.id);
         }
         await this.#applyUserIntent(event, runtime, text);
         return goal;
+    }
+
+
+    /**
+     * 语义目标判定：把「已有目标列表 + 用户消息」交给模型，返回复用节点或新目标标题。
+     * 只处理真人、新会话的首条实质消息；短续接/角色提示仍交给确定性规则快速跳过。
+     */
+    async #decideGoal(text, runtime) {
+        if (this.config.llm?.enabled !== true || this.config.llm?.primary !== true
+            || this.semanticGoal === null || this.backfilling) return null;
+        if (typeof runtime.subagentLabel === 'string' && runtime.subagentLabel !== '') return null;
+        const normalized = normalizeKey(text);
+        if (normalized.length < GOAL_MERGE_MIN_CHARS || GOAL_CONTINUATION_ONLY.test(normalized)) return null;
+        const title = titleFromText(text, this.config.maxTitleChars);
+        if (isRolePromptTitle(text) || GOAL_TEMPLATE_PATTERN.test(title)) return null;
+        const goals = [];
+        for (const node of this.store.state.nodes.values()) {
+            if (node.kind !== 'goal' || node.status === 'abandoned') continue;
+            const tags = Array.isArray(node.tags) ? node.tags : [];
+            if (tags.includes('goal:subagent') || tags.includes('archived')) continue;
+            if (isRolePromptTitle(node.title) || GOAL_TEMPLATE_PATTERN.test(String(node.title ?? ''))) continue;
+            goals.push({ id: node.id, title: node.title, summary: node.summary ?? '' });
+            if (goals.length >= 40) break;
+        }
+        try {
+            const decision = await this.semanticGoal({ text, goals });
+            if (decision === null || typeof decision !== 'object') return null;
+            if (typeof decision.goalId === 'string' && /^n\d+$/u.test(decision.goalId)) {
+                const node = this.store.state.nodes.get(decision.goalId);
+                if (node !== undefined && node.kind === 'goal' && node.status !== 'abandoned') return { node };
+            }
+            if (typeof decision.title === 'string' && decision.title.trim() !== '') {
+                return {
+                    title: clampText(cleanNodeTitle(decision.title.trim(), this.config.maxTitleChars), this.config.maxTitleChars),
+                    summary: clampText(decision.summary ?? '', this.config.maxSummaryChars, { keepNewlines: true }),
+                };
+            }
+        } catch (error) {
+            this.logger.warn?.('[explore-tree] 语义目标判定失败，回退词面匹配：' + (error instanceof Error ? error.message : String(error)));
+        }
+        return null;
+    }
+    /**
+     * 新会话的首条实质消息 → 复用的旧目标。
+     *
+     * 只处理真人目标（子代理各自有自己的 label，混在一起会把并发任务串线）；
+     * 短「继续/好的」不够判断研究主题，仍按会话新建。命中后只改 session.goalId，
+     * 不搬旧节点，后续 step/claim 自然挂到同一目标下。
+     */
+    async #resolveGoal(text, runtime) {
+        if (this.config.goalMode !== 'similar') return null;
+        if (this.config.newGoalOnTurnConclusion && runtime.sawConclusion === true) return null;
+        const normalized = normalizeKey(text);
+        if (normalized.length < GOAL_MERGE_MIN_CHARS || GOAL_CONTINUATION_ONLY.test(normalized)) return null;
+        const threshold = Number.isFinite(this.config.goalReuseThreshold)
+            ? Math.min(1, Math.max(0, this.config.goalReuseThreshold))
+            : 0.42;
+        const title = titleFromText(text, this.config.maxTitleChars);
+        if (isRolePromptTitle(text) || GOAL_TEMPLATE_PATTERN.test(title)) return null;
+        let best = null;
+        for (const node of this.store.state.nodes.values()) {
+            if (node.kind !== 'goal' || node.status === 'abandoned') continue;
+            const tags = Array.isArray(node.tags) ? node.tags : [];
+            if (tags.includes('goal:subagent') || tags.includes('archived')) continue;
+            if (isRolePromptTitle(node.title) || GOAL_TEMPLATE_PATTERN.test(String(node.title ?? ''))) continue;
+            const score = Math.max(
+                similarity(normalized, `${node.title ?? ''} ${node.summary ?? ''}`),
+                similarity(title, node.title ?? ''),
+            );
+            if (score < threshold) continue;
+            if (best === null || score > best.score + 1e-9
+                || (Math.abs(score - best.score) <= 1e-9
+                    && String(node.updatedAt ?? '') > String(best.node.updatedAt ?? ''))) {
+                best = { node, score };
+            }
+        }
+        return best?.node;
+    }
+
+    /**
+     * 子代理描述符：用宿主给的 label 建 goal。
+     *
+     * 子代理会话的首条用户消息通常是「你是 code-auditor…」这类角色提示，直接拿它建 goal
+     * 会让一棵子树的目标全是模板句。descriptor 通常先于用户消息到达，因此这里先建 goal；
+     * 若 descriptor 晚到、已有 goal 还是角色提示，则用 label 修正标题。
+     */
+    async #onSubagent(event) {
+        const label = clampText(cleanNodeTitle(event.label, this.config.maxTitleChars), this.config.maxTitleChars);
+        if (label === '') return null;
+        const runtime = this.#runtime(event.sessionId, event.turn ?? 0);
+        runtime.subagentLabel = label;
+        const session = this.#ensureSession(event);
+        const state = this.store.state;
+        const existing = session.goalId !== null ? state.nodes.get(session.goalId) : undefined;
+        if (existing === undefined) {
+            const goal = await this.#addNode({
+                parentId: null,
+                kind: 'goal',
+                title: label,
+                summary: `子代理任务：${label}`,
+                status: 'active',
+                origin: 'auto',
+                sessionId: event.sessionId,
+                turn: event.turn ?? null,
+                tags: ['goal:subagent'],
+            });
+            await this.#setSession(event.sessionId, { goalId: goal.id, activeNodeId: goal.id });
+            await this.#adoptRootSteps(event.sessionId, goal.id);
+            return goal;
+        }
+        const tags = Array.isArray(existing.tags) ? existing.tags : [];
+        // 只修正仍是角色提示的自动目标，不覆盖真人写下的目标标题。
+        if (isRolePromptTitle(existing.title) && !tags.includes('manual')) {
+            await this.#updateNode(existing.id, {
+                title: label,
+                tags: [...new Set([...tags, 'goal:subagent'])],
+            });
+        }
+        return existing;
     }
 
     /**
@@ -534,37 +709,58 @@ export class ResearchExtractor {
     }
 
     /**
-     * 跨轮结构边：新节点与「更早轮次」里主题最接近的节点连一条关系。
-     * 只连同 session、跨轮、词面相似 ≥ threadLinkThreshold 的最佳一条，避免噪音。
+     * 跨轮结构边：新节点与「更早轮次」里主题最接近的节点连关系。
+     *
+     * 只连同一目标（goal）下的候选：跨会话接续复用目标后，后来会话的证据/结论
+     * 才能接到前一会话的假设上；不同目标仍隔离。默认最多连 maxThreadLinks 条，
+     * 避免「每个节点只连一条」把论证图削成一条细链。
      */
     async #linkThreadEdges(sessionId, turn, node) {
         if (node === undefined || !Number.isInteger(turn) || turn <= 0) return;
         const state = this.store.state;
         const text = `${node.title} ${node.summary ?? ''}`;
-        let best = null;
+        const nodeGoalId = this.#rootGoalId(node);
+        const limit = Number.isFinite(this.config.maxThreadLinks)
+            ? Math.min(10, Math.max(1, Math.floor(this.config.maxThreadLinks)))
+            : 3;
+        const candidates = [];
         for (const other of state.nodes.values()) {
-            if (other.id === node.id || other.sessionId !== sessionId) continue;
+            if (other.id === node.id) continue;
             if (other.kind === 'goal' || other.kind === 'step' || other.kind === 'action'
                 || other.kind === 'artifact' || other.kind === 'note') continue;
-            if (other.turn === turn) continue; // 同轮关系由 parentId 表达
+            if (other.sessionId === sessionId && other.turn === turn) continue; // 同轮关系由 parentId 表达
             if (other.status === 'abandoned' && node.kind !== 'dead_end') continue;
+            const otherGoalId = this.#rootGoalId(other);
+            if (nodeGoalId !== null && otherGoalId !== null) {
+                if (nodeGoalId !== otherGoalId) continue;
+            } else if (other.sessionId !== sessionId) {
+                // 旧图里尚未归到 goal 的孤立节点：只在同会话内保守连边。
+                continue;
+            }
             const kind = this.#threadCandidateKind(node, other);
             if (kind === null) continue;
             const fullScore = similarity(text, `${other.title} ${other.summary ?? ''}`);
             const titleScore = similarity(node.title, other.title);
             const score = Math.max(fullScore, titleScore);
             if (score < this.config.threadLinkThreshold) continue;
-            if (best === null || score > best.score) best = { other, kind, score };
+            candidates.push({ other, kind, score });
         }
-        if (best === null) return;
-        if (this.#edgeExists(node.id, best.other.id, best.kind)) return;
-        await this.store.apply({
-            t: 'link',
-            from: node.id,
-            to: best.other.id,
-            kind: best.kind,
-            note: `跨轮关联 ${Math.round(best.score * 100)}%（第 ${turn} 轮 → 第 ${best.other.turn} 轮）`,
-        });
+        if (candidates.length === 0) return;
+        candidates.sort((a, b) => b.score - a.score);
+        let linked = 0;
+        for (const best of candidates) {
+            if (this.#edgeExists(node.id, best.other.id, best.kind)) continue;
+            const crossSession = best.other.sessionId !== sessionId;
+            await this.store.apply({
+                t: 'link',
+                from: node.id,
+                to: best.other.id,
+                kind: best.kind,
+                note: `${crossSession ? '跨会话' : '跨轮'}关联 ${Math.round(best.score * 100)}%（第 ${turn} 轮 → 第 ${best.other.turn} 轮）`,
+            });
+            linked += 1;
+            if (linked >= limit) break;
+        }
     }
 
     #edgeExists(from, to, kind) {
@@ -684,6 +880,8 @@ export class ResearchExtractor {
 
         // ranked（默认）：先把本段推理收进候选池，再由 selectClaims 决定「谁值得落节点」。
         this.#collectClaims(event, runtime, units);
+        // 语义主路径：只在轮末交给模型统一建树；这里的候选池留作模型失败时的兜底。
+        if (this.#semanticPrimary()) return step;
         await this.#flushClaims(event, runtime, step);
         return step;
     }
@@ -762,6 +960,12 @@ export class ResearchExtractor {
                 }
                 if ((claim.kind === 'question' || claim.kind === 'hypothesis')
                     && isReasoningNoiseText(claim.claim || segment)) {
+                    runtime.narrationCount = (runtime.narrationCount ?? 0) + 1;
+                    continue;
+                }
+                // 所有 kind 都挡纯自我指令：「Read select.js…」「This gives evidence of…」
+                // 「Final answer…」只该进轮摘要，不该成为研究节点。显式标签已由分类器保留。
+                if (isSelfInstruction(claim.claim || segment)) {
                     runtime.narrationCount = (runtime.narrationCount ?? 0) + 1;
                     continue;
                 }
@@ -878,8 +1082,9 @@ export class ResearchExtractor {
             const parentId = this.#topicAwareParent(item.kind, item.text, rawParentId, step.id, runtime, event.sessionId);
             const existingId = runtime.claimNodes.get(item.key);
             const cached = existingId === undefined ? undefined : this.store.state.nodes.get(existingId);
-            const title = clampText(item.title || thoughtTitle(item.text, this.config.maxTitleChars), this.config.maxTitleChars);
-            const summary = clampText(item.text, this.config.maxThoughtChars, { keepNewlines: true });
+            const rawTitle = item.title || thoughtTitle(item.text, this.config.maxTitleChars);
+            const title = clampText(cleanNodeTitle(rawTitle, this.config.maxTitleChars) || '想法', this.config.maxTitleChars);
+            const summary = clampText(cleanNodeSummary(item.text, title), this.config.maxThoughtChars, { keepNewlines: true });
             const status = THOUGHT_STATUS[item.kind] ?? 'open';
             if (cached !== undefined) {
                 const patch = {};
@@ -1105,12 +1310,13 @@ export class ResearchExtractor {
     async #onAssistantMessage(event) {
         const runtime = this.#runtime(event.sessionId, event.turn ?? 0);
         runtime.lastAssistantText = clampText(event.text, 4000, { keepNewlines: true });
-        if (event.final !== false && this.config.captureAnswerSections
+        if (event.final !== false && this.config.captureAnswerSections && !this.#semanticPrimary()
             && runtime.thoughtCount === 0
             && runtime.lastAssistantText.length >= this.config.minAnswerChars) {
             await this.#recordAnswerSections(event, runtime);
         }
-        if (event.final !== false && this.config.detectConclusions && runtime.sectionsCreated !== true
+        if (event.final !== false && this.config.detectConclusions && !this.#semanticPrimary()
+            && runtime.sectionsCreated !== true
             && runtime.lastAssistantText !== '' && looksLikeConclusion(runtime.lastAssistantText)) {
             await this.#recordConclusion(event, runtime);
         }
@@ -1414,11 +1620,7 @@ export class ResearchExtractor {
         const runtime = this.#runtime(event.sessionId, event.turn ?? 0);
         const state = this.store.state;
         let step = runtime.stepId !== null ? state.nodes.get(runtime.stepId) : undefined;
-        // 轮末定稿：长轮次里被替换/折叠的节点在这里收敛。
-        if (this.config.selectionStrategy !== 'chronological' && step !== undefined) {
-            await this.#flushClaims(event, runtime, step);
-            step = this.store.state.nodes.get(step.id) ?? step;
-        }
+        let semanticApplied = false;
         const aborted = event.aborted === true || (event.error !== undefined && event.error !== null);
         if (step !== undefined) {
             let summary = step.summary;
@@ -1459,17 +1661,38 @@ export class ResearchExtractor {
             }
         }
         const finalText = clampText(event.text ?? runtime.lastAssistantText ?? '', 4000, { keepNewlines: true });
-        if (this.config.detectConclusions && finalText !== '' && looksLikeConclusion(finalText)) {
+        // 语义主路径：整轮只调用一次模型，由它决定主题、节点、父子与关系。
+        // 模型未配置/超时/结构非法时 semanticApplied=false，走下面的确定性兜底。
+        if (this.#semanticPrimary() && step !== undefined) {
+            semanticApplied = await this.#runSemanticPlan(event, runtime, step);
+        }
+        // 确定性兜底：长轮次里被替换/折叠的节点在这里收敛。
+        if (!semanticApplied && this.config.selectionStrategy !== 'chronological' && step !== undefined) {
+            await this.#flushClaims(event, runtime, step);
+            step = this.store.state.nodes.get(step.id) ?? step;
+        }
+        if (!semanticApplied && this.config.detectConclusions && finalText !== '' && looksLikeConclusion(finalText)) {
             await this.#recordConclusion(event, runtime);
         }
         if (this.config.newGoalOnTurnConclusion && runtime.sawConclusion === true) {
             await this.#setSession(event.sessionId, { goalId: null });
         }
-        await this.#maybeSeedTopic(event, runtime, step ?? null);
+        if (!semanticApplied) await this.#maybeSeedTopic(event, runtime, step ?? null);
         this.#scheduleTopicDigest(event, runtime);
-        this.#scheduleLlmExtract(event, runtime, step ?? null);
+        if (!semanticApplied) this.#scheduleLlmExtract(event, runtime, step ?? null);
+        // 下一轮的默认落点：本轮 topic → step 的 topic 父级 → goal。
+        // 不再把 activeNodeId 指向 step：step 是时间桶，下一轮 add 省略 parentId
+        // 时会把所有想法继续平铺在同一个轮次节点下。
+        const stepParent = step?.parentId === null || step?.parentId === undefined
+            ? undefined
+            : this.store.state.nodes.get(step.parentId);
+        const nextFocusId = runtime.activeTopicId
+            ?? (stepParent?.kind === 'topic' ? stepParent.id : null)
+            ?? this.#goalId(event.sessionId)
+            ?? step?.id
+            ?? null;
         await this.#setSession(event.sessionId, {
-            activeNodeId: step?.id ?? this.#goalId(event.sessionId),
+            activeNodeId: nextFocusId,
             turn: runtime.turn,
         });
         return step;
@@ -1512,8 +1735,11 @@ export class ResearchExtractor {
             // 避免一句「无需发布云端」也生成一个新主题。
             if (claimCount < Math.min(2, this.config.topicSeedMinClaims)) return null;
         }
+        const direct = [...runtime.claimNodes.values()]
+            .map((id) => state.nodes.get(id))
+            .filter((node) => node !== undefined && node.parentId === step.id);
         const raw = String(step.title ?? '').replace(/^第\s*\d+\s*轮[：:]\s*/u, '').trim();
-        const title = clampText(raw.length >= 4 ? raw : '本轮研究', 60);
+        const title = this.#topicTitleOf(runtime, raw, direct);
         const topic = await this.#addNode({
             parentId: goalId,
             kind: 'topic',
@@ -1525,9 +1751,6 @@ export class ResearchExtractor {
             stepId: step.id,
             tags: ['candidate', 'auto-topic'],
         });
-        const direct = [...runtime.claimNodes.values()]
-            .map((id) => state.nodes.get(id))
-            .filter((node) => node !== undefined && node.parentId === step.id);
         const roots = [];
         for (const node of direct) {
             if (isApproachKind(node.kind) || node.kind === 'conclusion' || node.kind === 'dead_end') {
@@ -1564,6 +1787,34 @@ export class ResearchExtractor {
         }
         runtime.activeTopicId = topic.id;
         return topic;
+    }
+
+    /**
+     * 给自动 topic 起标题：角色提示/占位标题不直接进树。
+     *
+     * 优先级：子代理 label（角色提示场景）> 本轮首条实质想法 > 清理后的轮次标题。
+     * 结果限长 60，留出简报里「标题（digest）」的空间。
+     */
+    #topicTitleOf(runtime, raw, direct) {
+        const rolePrompt = isRolePromptTitle(raw);
+        const placeholder = raw.length < 4 || isPlaceholderTopicTitle(raw);
+        if (rolePrompt && typeof runtime.subagentLabel === 'string' && runtime.subagentLabel !== '') {
+            return clampText(cleanNodeTitle(runtime.subagentLabel, 60), 60);
+        }
+        if (rolePrompt || placeholder) {
+            const fallback = direct
+                .map((node) => String(node.title ?? '').trim())
+                .find((title) => title.length >= 4
+                    && !isRolePromptTitle(title)
+                    && !isPlaceholderTopicTitle(title));
+            if (fallback !== undefined) {
+                const cleaned = cleanNodeTitle(fallback, 60);
+                if (cleaned.length >= 4) return clampText(cleaned, 60);
+            }
+        }
+        const cleaned = cleanNodeTitle(raw, 60);
+        if (cleaned.length >= 4) return clampText(cleaned, 60);
+        return clampText(raw.length >= 4 ? raw : '本轮研究', 60);
     }
 
     /**
@@ -1632,6 +1883,190 @@ export class ResearchExtractor {
         return lines.join('\n');
     }
 
+
+
+    /**
+     * 轮末语义建树：把本轮意图/推理/回答交给单独的模型，换回「主题 + 节点 + 关系」。
+     * 返回 false 表示未配置路由、超时、结构非法或落库失败，调用方回退确定性提取。
+     */
+    async #runSemanticPlan(event, runtime, step) {
+        if (!this.#semanticPrimary() || this.semanticTurn === null) return false;
+        const goalId = this.#goalId(event.sessionId);
+        if (goalId === null) return false;
+        const state = this.store.state;
+        const goal = state.nodes.get(goalId);
+        if (goal === undefined) return false;
+        const topics = [];
+        for (const node of state.nodes.values()) {
+            if (node.kind !== 'topic' || node.parentId !== goalId) continue;
+            if (node.status === 'abandoned') continue;
+            topics.push({
+                id: node.id,
+                title: node.title,
+                digest: typeof node.digest === 'string' ? node.digest : '',
+                openLeaves: this.#openLeafRootCount(node.id),
+            });
+            if (topics.length >= 16) break;
+        }
+        const nodes = [];
+        for (const node of state.nodes.values()) {
+            if (THOUGHT_STATUS[node.kind] === undefined) continue;
+            if (this.#rootGoalId(node) !== goalId) continue;
+            nodes.push({ id: node.id, kind: node.kind, title: node.title, parentId: node.parentId ?? null });
+            if (nodes.length >= 60) break;
+        }
+        const failures = (runtime.toolFailures ?? []).slice(0, 6).map((item) => ({ tool: item.tool, error: item.error }));
+        const payload = {
+            sessionId: event.sessionId,
+            turn: runtime.turn,
+            stepId: step.id,
+            goalId,
+            goal: { id: goal.id, title: goal.title },
+            intent: runtime.lastUserText ?? '',
+            reasoning: String(runtime.turnReasoning ?? ''),
+            answer: String(runtime.lastAssistantText ?? ''),
+            topics,
+            nodes,
+            failures,
+        };
+        let plan;
+        try {
+            plan = await this.semanticTurn(payload);
+        } catch (error) {
+            this.logger.warn?.('[explore-tree] 语义建树失败，回退确定性提取：' + (error instanceof Error ? error.message : String(error)));
+            return false;
+        }
+        if (plan === null || typeof plan !== 'object') return false;
+        try {
+            await this.#applySemanticPlan(payload, plan, runtime);
+        } catch (error) {
+            this.logger.warn?.('[explore-tree] 语义建树落库失败，回退确定性提取：' + (error instanceof Error ? error.message : String(error)));
+            return false;
+        }
+        return true;
+    }
+
+    /** 把模型计划落成 store 操作：主题复用/新建，claims 两遍建（先节点后父子），最后建关系。 */
+    async #applySemanticPlan(payload, plan, runtime) {
+        const state = this.store.state;
+        const step = state.nodes.get(payload.stepId);
+        if (step === undefined) return;
+        const goalId = payload.goalId;
+        let topicId = null;
+        const topicPlan = plan.topic;
+        if (topicPlan !== null && topicPlan !== undefined && typeof topicPlan === 'object') {
+            if (typeof topicPlan.id === 'string' && /^n\d+$/u.test(topicPlan.id)) {
+                const existing = state.nodes.get(topicPlan.id);
+                if (existing !== undefined && existing.kind === 'topic' && existing.parentId === goalId
+                    && existing.status !== 'abandoned') topicId = existing.id;
+            }
+            if (topicId === null && typeof topicPlan.title === 'string' && topicPlan.title.trim() !== '') {
+                const rawTitle = cleanNodeTitle(topicPlan.title.trim(), this.config.maxTitleChars);
+                const title = clampText(rawTitle || titleFromText(payload.intent, this.config.maxTitleChars), this.config.maxTitleChars);
+                const topic = await this.#addNode({
+                    parentId: goalId,
+                    kind: 'topic',
+                    title,
+                    summary: clampText(typeof topicPlan.summary === 'string' ? topicPlan.summary : '', this.config.maxSummaryChars, { keepNewlines: true }),
+                    status: 'active',
+                    origin: 'auto',
+                    sessionId: payload.sessionId,
+                    turn: payload.turn,
+                    stepId: payload.stepId,
+                    tags: ['candidate', 'auto-topic', 'semantic'],
+                });
+                topicId = topic.id;
+                if (typeof topicPlan.digest === 'string' && topicPlan.digest.trim() !== '') {
+                    const digest = clampText(topicPlan.digest.trim(), 160);
+                    await this.store.apply({
+                        t: 'updateNode',
+                        id: topic.id,
+                        patch: { digest, digestSource: 'llm', digestBasis: digestBasisOf(this.store.state, topic, digest) },
+                    });
+                }
+            }
+        }
+        if (topicId !== null) runtime.activeTopicId = topicId;
+        const maxNodes = Number.isFinite(this.config.llm?.planMaxNodes)
+            ? Math.max(1, Math.min(40, Math.floor(this.config.llm.planMaxNodes)))
+            : 12;
+        const byTemp = new Map();
+        const created = [];
+        for (const claim of (Array.isArray(plan.claims) ? plan.claims : []).slice(0, maxNodes)) {
+            if (claim === null || typeof claim !== 'object') continue;
+            if (THOUGHT_STATUS[claim.kind] === undefined) continue;
+            const title = clampText(cleanNodeTitle(typeof claim.title === 'string' ? claim.title.trim() : '', this.config.maxTitleChars), this.config.maxTitleChars);
+            if (title === '') continue;
+            const summary = clampText(cleanNodeSummary(typeof claim.summary === 'string' ? claim.summary : '', title), this.config.maxSummaryChars, { keepNewlines: true });
+            const fp = fingerprint('auto:semantic', payload.sessionId + '\u0000' + normalizeKey(title));
+            const existing = findByFingerprint(state, fp);
+            if (existing.length > 0) {
+                const hit = existing[0];
+                if (typeof claim.tempId === 'string' && claim.tempId !== '') byTemp.set(claim.tempId, hit.id);
+                runtime.claimNodes.set(typeof claim.tempId === 'string' && claim.tempId !== '' ? claim.tempId : hit.id, hit.id);
+                continue;
+            }
+            const status = ['open', 'active', 'done', 'abandoned'].includes(claim.status) ? claim.status : THOUGHT_STATUS[claim.kind];
+            const node = await this.#addNode({
+                parentId: topicId ?? step.id,
+                kind: claim.kind,
+                title,
+                summary,
+                status,
+                origin: 'auto',
+                sessionId: payload.sessionId,
+                turn: payload.turn,
+                stepId: payload.stepId,
+                tags: ['llm', 'semantic', claim.kind],
+                refs: [{ kind: 'llm', value: 'semantic' }],
+                fingerprint: fp,
+            });
+            runtime.autoCount = (runtime.autoCount ?? 0) + 1;
+            runtime.claimCreatedNodes.add(node.id);
+            if (typeof claim.tempId === 'string' && claim.tempId !== '') byTemp.set(claim.tempId, node.id);
+            runtime.claimNodes.set(typeof claim.tempId === 'string' && claim.tempId !== '' ? claim.tempId : node.id, node.id);
+            created.push({ claim, node });
+        }
+        for (const item of created) {
+            const parentId = this.#semanticParentId(item.claim.parent, payload, topicId, byTemp);
+            if (parentId !== null && item.node.parentId !== parentId) {
+                await this.store.apply({ t: 'moveNode', id: item.node.id, parentId });
+            }
+        }
+        const allowedEdges = new Set(['supports', 'contradicts', 'refines', 'depends', 'related', 'continues']);
+        for (const link of (Array.isArray(plan.links) ? plan.links : [])) {
+            if (link === null || typeof link !== 'object') continue;
+            if (!allowedEdges.has(link.kind)) continue;
+            const from = this.#semanticNodeId(link.from, payload, byTemp);
+            const to = this.#semanticNodeId(link.to, payload, byTemp);
+            if (from === null || to === null || from === to) continue;
+            if (this.#edgeExists(from, to, link.kind)) continue;
+            await this.store.apply({ t: 'link', from, to, kind: link.kind, note: '语义模型关联' });
+        }
+        runtime.thoughtCount = runtime.claimNodes.size;
+    }
+
+    /** parent/temp/id -> 真实节点 id；只允许本轮 step、主题、已有节点或本轮 temp。 */
+    #semanticParentId(parent, payload, topicId, byTemp) {
+        if (typeof parent !== 'string' || parent === '') return topicId ?? payload.stepId;
+        if (parent === 'topic') return topicId ?? payload.stepId;
+        if (parent === 'step') return payload.stepId;
+        if (byTemp.has(parent)) return byTemp.get(parent);
+        if (/^n\d+$/u.test(parent)) {
+            const node = this.store.state.nodes.get(parent);
+            if (node !== undefined && node.id !== payload.stepId) return node.id;
+        }
+        return topicId ?? payload.stepId;
+    }
+
+    /** link 端点：temp 优先，其次已有节点 id；非法返回 null。 */
+    #semanticNodeId(value, payload, byTemp) {
+        if (typeof value !== 'string' || value === '') return null;
+        if (byTemp.has(value)) return byTemp.get(value);
+        if (/^n\d+$/u.test(value) && this.store.state.nodes.has(value)) return value;
+        return null;
+    }
+
     /**
      * 轮末异步 LLM 旁路：把本轮推理交给宿主模型换回结构化 claim。
      * 不阻塞事件摄取；失败只记日志，确定性提取结果不受影响。
@@ -1685,7 +2120,7 @@ export class ResearchExtractor {
         for (const claim of claims.slice(0, maxClaims)) {
             if (claim === null || typeof claim !== 'object') continue;
             if (THOUGHT_STATUS[claim.kind] === undefined) continue;
-            const title = typeof claim.title === 'string' ? claim.title.trim() : '';
+            const title = typeof claim.title === 'string' ? cleanNodeTitle(claim.title.trim(), this.config.maxTitleChars) : '';
             if (title === '') continue;
             const rawParentId = typeof claim.parentId === 'string' && turnParentIds.has(claim.parentId)
                 ? claim.parentId
@@ -1695,7 +2130,7 @@ export class ResearchExtractor {
                 parentId,
                 kind: claim.kind,
                 title: clampText(title, this.config.maxTitleChars),
-                summary: clampText(typeof claim.summary === 'string' ? claim.summary : '', this.config.maxSummaryChars),
+                summary: clampText(cleanNodeSummary(typeof claim.summary === 'string' ? claim.summary : '', title), this.config.maxSummaryChars),
                 status: THOUGHT_STATUS[claim.kind],
                 tags: ['llm', claim.kind],
                 origin: 'auto',
@@ -1818,6 +2253,19 @@ export class ResearchExtractor {
         return session?.activeNodeId ?? null;
     }
 
+    /** 节点所属的根目标（沿 parentId 上溯）；跨会话连边只允许发生在同一目标内。 */
+    #rootGoalId(node) {
+        let current = node;
+        const seen = new Set();
+        while (current !== undefined && current !== null && !seen.has(current.id)) {
+            if (current.kind === 'goal') return current.id;
+            seen.add(current.id);
+            if (current.parentId === null || current.parentId === undefined) return null;
+            current = this.store.state.nodes.get(current.parentId);
+        }
+        return null;
+    }
+
     /** 工具失败不逐条建 dead_end：聚合到轮次摘要，避免树里堆满「失败：xxx」。 */
     #noteToolFailure(runtime, event, targetId) {
         const list = runtime.toolFailures ?? (runtime.toolFailures = []);
@@ -1934,10 +2382,8 @@ export function conclusionTitle(text) {
         .trim();
     const stripped = cleaned.replace(/^(结论|小结|总结|综上|因此|所以|最终答案|答案)[:：\s]*/u, '');
     const firstSentence = stripped.split(/(?<=[。！？.!?])\s*/)[0] ?? stripped;
-    const title = firstSentence.trim().replace(/[。！？.!?]+$/u, '').trim() === ''
-        ? '结论'
-        : firstSentence.trim().replace(/[。！？.!?]+$/u, '').trim();
-    return title.length > 120 ? `${title.slice(0, 119)}…` : title;
+    const title = cleanNodeTitle(stripNarrationLead(firstSentence.trim()), 120);
+    return title === '' ? '结论' : title;
 }
 
 // ─────────────────────────── 推理链 → 想法 ───────────────────────────
@@ -2057,11 +2503,8 @@ export function thoughtTitle(text, max = 120) {
             .replace(/\s+/gu, ' '),
     );
     if (cleaned === '') return '想法';
-    const first = (cleaned.split(SENTENCE_SPLIT)[0] ?? cleaned)
-        .replace(/^(?:(?:hmm+|ok(?:ay)?|actually|well|so|now|thus|therefore|wait|let me|let's)\b[,，:：\s-]*)+/iu, '')
-        .trim();
-    const title = first.replace(/^[，,、;；:：\s]+|[，,、;；:：\s]+$/gu, '') || '想法';
-    return title.length > max ? `${title.slice(0, Math.max(0, max - 1))}…` : title;
+    const first = (cleaned.split(SENTENCE_SPLIT)[0] ?? cleaned).trim();
+    return cleanNodeTitle(first, max) || '想法';
 }
 
 const DISPLAY_MATH_PATTERN = /(?:\$\$[\s\S]*?\$\$)|(?:\\\[[\s\S]*?\\\])|(?:\\begin\{(?:bmatrix|pmatrix|matrix|aligned|cases|array)\})/u;
@@ -2263,7 +2706,7 @@ function cleanSectionTitle(value) {
         .replace(/^[.:：、，,;；\s]+|[.:：、，,;；\s]+$/gu, '')
         .trim();
     if (text === '') return '';
-    return text.length > 100 ? `${text.slice(0, 99)}…` : text;
+    return truncateAtBoundary(stripNarrationLead(text), 100);
 }
 
 /** 长段落按句子聚合到 maxChars；单句仍超长时按长度硬切（最多 8 片）。 */

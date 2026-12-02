@@ -1,5 +1,6 @@
 node_modules/
 .explore-tree/
+.explore-tree-backup-*/
 .office/
 .tmp/
 .tmp-*

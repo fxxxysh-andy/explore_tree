@@ -1,5 +1,251 @@
 # Changelog
 
+## 0.34.0 — 2026-12-02
+
+### 改进（研究树布局：自适应铺开并列主题）
+
+- 画布不再固定按 920px 换行：从 920px 起步、每次放大 1.25 倍，取整棵树宽高比最接近 1.6
+  的一版。当前 109 节点图从 924×10,740（16 个主题纵向排成一条长链）变为 5,454×3,252，
+  主题行按 4 / 8 / 4 张并排铺开。
+- 深层节点每个父节点每行最多 4 张卡，单个主题内部保持紧凑；根节点的主题仍按搜索出的
+  宽度铺开。只改变视觉换行，不改 parentId、层级或关系边端点。
+- 紧凑模式同样自适应：同一张图 3,544×2,172（宽高比 1.63）。
+- 新增客户端布局测试（并列主题同排、卡片不重叠）；`npm test` 306 tests / 13 suites 全过。
+
+### 新增（语义 LLM 主路径）
+
+- `config.llm.enabled=true` 且 `llm.primary=true`（默认）时，建树改由模型负责：
+  新会话首条实质消息先判定复用/新建目标；轮末把意图、推理、回答、既有主题/节点交给模型，
+  换回 `{topic, claims, links}`，由 `#applySemanticPlan` 落成主题、节点、父子与关系边。
+- 新增 `src/host/llm.js`：`buildGoalPrompt`/`parseGoalResponse`、
+  `buildTurnPlanPrompt`/`parseTurnPlanResponse`、`chooseGoalWithLlm`/`planTurnWithLlm`；
+  kind/edge/parent 白名单校验，非法结构返回 null 触发回退。
+- 路由：优先 `llm.provider`/`llm.model`，未配置时沿用「AI 解析」设置页路由；必须显式
+  `llm.enabled=true` 才调用，避免只配置 analysis 就悄悄自动建树。
+- 回退：模型超时/失败/结构非法/落库失败时返回 false，继续走确定性 `#flushClaims` 与结论识别；
+  成功时跳过确定性 `#maybeSeedTopic` 与旧版 `#scheduleLlmExtract`，避免双重建树。
+- 配置：新增 `llm.primary`（默认 true）与 `llm.planMaxNodes`（默认 12，1–40）。
+- 测试：新增语义 parser、prompt、调用与提取器集成 7 项；本版累计 `npm test` 306 tests / 13 suites 全过。
+- 文档：README 配置表与 `docs/design.md` 6.3 同步说明。
+
+### 新增（P2：形状驱动的执行计划）
+
+- 新增 `src/core/policy.js`：把 `shapeOf` 的 verdict（chronicle / wide-shallow / deep-narrow /
+  one-sided / stalled / saturated / balanced）翻译成最多 5 步的执行计划。每步带 `move`、
+  `targetId`、可核对的 `reason` 与一个 `probe` 判据；`attach` 只复用已有 evidence，
+  `falsify`/`discriminate` 要求写清观察量与阈值，`consolidate` 要求写适用边界，
+  不再把「继续找支持」当默认动作。
+- `computePlan` 优先用焦点所在 goal，其次最近更新的 goal；`planFromShape` 可复用已算好的 shape。
+  `frontier` 返回值新增 `plan` 字段，文本面渲染「执行计划」；建议列表保持不变。
+- 修复 `shapeOf` 的焦点回退按节点 id 字符串排序的问题（`n9` > `n11`）：节点超过 9 个时
+  会错把倒数第二个 claim 当最新焦点，导致 `spineDepth` 少一层、deep-narrow 误判；现在按
+  `updatedAt` → `createdAt` → 数字 id 选择。
+- 测试：新增 `test/unit/policy.test.js` 7 项、`test/unit/shape-focus.test.js` 1 项；
+  `npm test` 与 `npm run check` 全过。
+
+### 改进（P1：目标复用与跨会话论证连边）
+
+- **目标复用**：新会话的首条实质用户消息与已有目标词面相似（默认阈值 0.42）时，
+  直接挂回旧目标，不再每会话新建一个根；短接续语（<10 字、「继续/好的」等）、
+  子代理目标与角色提示模板（「你是…」「工作区：…」）不参与复用，避免把无关会话串线。
+  配置 `extract.goalMode: session` 可切回旧行为。
+- **跨会话连边**：`#linkThreadEdges` 不再限制同一 session，只要求节点在同一 goal 下；
+  每个新想法最多连 `extract.maxThreadLinks`（默认 3）条跨轮/跨会话关系边，
+  后一会话的证据/结论可以接到前一会话的假设上。旧图里未归属 goal 的孤立节点仍保守地只在同会话内连边。
+- **测试**：新增 goal 复用 4 项、跨会话 supports 1 项；`npm test` 286 tests / 13 suites 全过，
+  `npm run check` 通过。
+- 历史图迁移：P3 已清理重复/噪声/归档节点与超长标题（1529 → 1217），但旧图仍有 34 个 goal 根；目标复用只作用于新会话，旧根未合并。
+
+### 新增（P3：旧图清理与批量写入）
+
+- 新增 `src/core/migrate-clean.js` 与 `scripts/migrate-clean.mjs`：默认 dry-run，`--apply`
+  前把 `graph.json` / `journal.jsonl` / `archive.jsonl` 备份到
+  `.explore-tree-backup-<时间戳>/`。清理规则：同父同 kind 同标题合并、复用 trunk 迁移把
+  相关 step 子节点送到 topic、删除 noise 叶/旧 note/archived 节点（子节点上移）、
+  超长标题按标点截断到 60 字；支持 `--keep-archived`、`--max-title`、`--threshold`。
+- `WorkspaceGraphStore.applyMany`：一次取锁、一次吸收外部 journal、一次批量追加日志，
+  避免几百条迁移操作逐条 append 的 I/O 与锁开销；中途失败也会把已应用操作落日志。
+- `updateNode` / `moveNode` 新增 `preserveUpdatedAt`，清理与迁移不刷新旧节点的
+  `updatedAt`，避免旧研究重新挤进「最近活跃」排序。
+- 清理删除/合并节点时同步回填受影响的会话 `activeNodeId` 到保留者或最近祖先，
+  避免会话游标指向已删除节点导致 `validateGraph` 失败。
+- 新增激进模式 `--drop-trace --drop-dead-ends`：删除 step/action/artifact 与 dead_end，
+  子节点上移，过程仍留在 journal；树只保留论据层。
+- 本仓库实测：默认清理 1529 → 1217；激进模式再删 246 个 trace 与 127 个 dead_end，
+  最终 857 节点 / 34 根，`validateGraph` 通过；测试新增 cleanup 计划、激进模式与
+  store 落盘 3 项。
+
+### 新增（研究图形状度量 P0，只读）
+
+- 新增 `src/core/shape.js`：把研究图压成可比较的形状指标——未决 claim、有据/被反驳数、
+  link/覆盖率、dust、spine 深度、活跃宽度、分支点与饱和度；step/action/note/artifact 视为
+  trace 并穿透，旧图里挂在 step 下的 claim 仍能进入论证层统计。
+- gate 与 verdict：未决 claim 的 linkage 低于 0.35 时给出 `linkage` gate，提示先补论据链；
+  verdict 依次识别 chronicle / saturated / deep-narrow / wide-shallow / one-sided / stalled / balanced。
+- 新增 `scripts/shape-report.mjs` 与 `npm run shape-report`：对真实 `.explore-tree/graph.json`
+  打印 totals、gate、flags 和按未决 claim 排序的 topic；支持 `--json`、`--top N`。
+- 接入 frontier：未决 claim ≥6 且 linkage 低于 0.35 时，首条建议改为 `triage`「先补论据链」，
+  未验证假设改为 `attach`（先复用已有证据/结论），不再直接推 `verify`；frontier 结果附带
+  `shape.verdict/gate/totals`，简报 notes 也会带形状摘要。
+- 质量门补漏：时间戳/括号碎片（如 `10–12:20)`）、以路径开头的计划句
+  （如 `Keep .tmp not committed`）与纯元问题（如 `Is that okay`）不再落成永久 claim；
+  显式「假设：/证据：」标签仍优先。
+- 测试：新增 shape 单测 15 项、frontier gate 1 项、claim 质量门 1 项；
+  `npm test` 281 tests / 13 suites 全过，`npm run check` 通过。
+
+### 修复（研究轨迹页签首次加载整块空白）
+
+- **根因**：`lib/client.js` 的 `workspacePath(item)` 直接读 `item.path`。面板首次刷新时
+  `state.snapshot` 仍是 `null`，`setState` 更新函数里
+  `workspacePath(previous.snapshot?.workspace)` 收到 `undefined`，抛出
+  `TypeError: Cannot read properties of undefined (reading 'path')`；宿主把
+  `conversation.view` 的 slot entry 判为 crashed，页签只剩空白。
+- **修复**：`workspacePath` 对 `null/undefined/非对象` 返回空串，其余逻辑不变；
+  新增 client 契约测试锁定 `workspacePath(undefined)` 等空值输入。
+- 复现与验证：headless Edge 走真实 token 登录、打开本会话、点「研究轨迹」，
+  修复前控制台报上述 TypeError 且 `bodyLen` 停在 414；修复后面板渲染出
+  概览/研究树（1462 节点、999 想法、5 待办、64 关系），无异常。
+
+### 改进（研究树的可读性：局部/整体与并列宽度治理）
+
+- **画布同时给出局部与整体**：左侧大纲顶部新增 208×138 缩略图（全树矩形 + 当前视口框，点击跳转）；
+  画布上方新增粘性面包屑，显示到当前节点的路径、直接子节点数、层内关系数与「展开全部 / 收拢并列 /
+  定位 / 全图」；宽分支用背景带标出「并列 N · 显示 M · 未耦合 ⚠」。卡片改为标题 3 行、摘要 2 行，
+  脚注显示并列数或关系数，常规卡 280×148、紧凑卡 204×92。
+- **默认缩放可读**：整树能放进画布时适应宽度（≥0.62），否则以 0.86 的局部可读比例打开，
+  不再把几十个节点压成一条细线；手动缩放后不再自动改动。
+- **宽分支门控**：同一父节点超过 10（紧凑模式 6）个直接子节点时只展开最有代表性的子集——
+  第一个 topic（主干入口）、主题/结论/决策优先、同档最近更新优先，其余折成「＋N 个并列分支」；
+  选中/搜索命中/本轮新增连同祖先强制保留。点合成卡或「收拢并列」切换。
+- **模型侧宽度治理**：add 的默认父节点在焦点是 step/action/artifact/note 时自动上提到最近的
+  topic/goal；父节点达到宽度上限（goal 12、topic 10、其余 8）返回 `PARENT_TOO_WIDE`（goal/topic 下新增
+  topic 不受此限，作为拆题恢复路径），一次
+  `children` 批量超过新节点自身上限返回 `BATCH_TOO_WIDE`，两者都要求先综合/拆题/连边，
+  `allowWide:true` 仅用于明确批量导入；轮末焦点回到 topic 而不是 step。
+- **沿树展开的行为约定**：系统提示新增「写前先 walk」「父子只表达细化/支撑，并列用 link」
+  「walk 出现 ⚠ 或宽度错误先治理」；同一父节点一轮最多新增 3 个兄弟。显式传 `id`/`focus` 的
+  `walk` 会把会话写入光标移到该节点，随后 `add` 默认落在这条分支上，不会走回旧的 topic 焦点。
+- **walk 诊断**：直接子节点 ≥5 且层内关系为 0 时给 `CHILDREN_UNCOUPLED` 与 `couple`/`synthesize`
+  建议，≥8 时给 `NODE_WIDE`；路径行直接提示「并列宽度 N · 层内关系 0」。统计行增加层宽/层内关系。
+- **测试**：新增 client 宽分支门控 1 项、host 批量宽度 1 项、navigate 层内关系 1 项；
+  `npm test` 263 tests / 13 suites 全过，`npm run check` 通过。
+
+### 改进（轮首简报 v2：本会话优先、去重与按活跃排序）
+
+- `src/core/trunk.js`：没有 topic 时不再输出「主干：尚未建立（record add kind=topic…）」教程句，
+  改为列出本会话未决（`collectOpenItems`），没有未决则列最近 conclusion/decision/dead_end。
+- 标题去重：目标/主干/其他主干/待办叶根/可认领按 `briefTitleKey` 去重，同一句角色提示不再在
+  多个段落重复展开；本目标的主干标题即使与目标同句也保留，避免只剩「主干：（digest）」。
+- 「其他主干」由按 order 升序改为 done 后置 → updatedAt 降序 → priority → order，旧 topic
+  不再长期占据版面。
+- 「可认领」仅在全图存在 topic.owner（多 agent 场景）时输出；「主干建议」只保留本会话 goal 的
+  直接 topic，「叶子建议」只保留本会话节点上的建议，旧会话的 n452/n453 不再霸屏。
+- `src/core/frontier.js`：新增 `rankByActivity`/`rankUnverified`/`activityBoost`，未验证假设、
+  未决项与死路按「本会话优先 → 最近更新」排序，limit 窗口不再被最早写入的旧项占满。
+- 测试：trunk 新增 6 个、frontier 新增 1 个、host 更新 1 个断言。
+
+### 改进（P0：子代理归属、topic 标题治理、可认领活跃过滤）
+
+- **子代理归属**：`src/host/translate.js` 把 `subagent/descriptor` 翻译为 `session.subagent`
+  （携带 `label`/`mode`/`provider`）；`src/core/extract.js` 在首个用户消息前记录
+  `runtime.subagentLabel`，没有 goal 时用 label 建 `goal:subagent` 目标，已有角色提示目标时
+  改成 label；topic 标题也优先用 label/本轮实质想法，子代理角色提示不再优先成为新目标/主题。
+- **topic 标题治理**：`src/core/quality.js` 新增 `isRolePromptTitle`/`isPlaceholderTopicTitle`。
+  新 topic 依次尝试子代理 label、本轮首条实质想法、清理后的轮次标题；旧图迁移在
+  `src/core/migrate.js`（`planTopicTitleMigration`/`applyTopicTitleMigration`），只取
+  conclusion/decision 子节点，并过滤状态词、计数、Markdown 片段与截断标题。迁移脚本
+  `scripts/migrate-topic-title.mjs` 默认 dry-run，写回前备份，不刷新 `updatedAt`。
+- **可认领相关性**：`src/core/trunk.js` 增加 14 天活跃窗口（以图内最新 `updatedAt` 为基准），
+  `renderBrief` 与 `trunkFrontier` 只给最近活跃 topic 发认领建议。
+- **真实图 dry-run**：explore-tree 的 14 个角色/占位标题中 5 个可高置信替换，9 个因没有合格
+  子结论而保留；未执行 `--apply`（需先停 `dsh web`）。
+- **测试**：新增 9 项（旧图迁移、子代理归属、topic 标题与可认领活跃过滤）；`npm test` 260
+  tests / 13 suites 全过，`npm run check` 通过（check 纳入 `src/core/migrate.js`）。
+
+## 0.33.0 — 2026-11-07
+
+### 修复（大模型无法配置：保存 500 home_unavailable）
+
+- **根因**：设置页保存模型路由时，`#analysisOverridePath()` 直接取 `process.env.DSH_HOME`；
+  dsh web 进程没有该环境变量时返回 null，随后抛 500 `home_unavailable`。同一服务的
+  `#indexPath()` 早已有 `os.homedir()/.dsh` 兜底，配置路径漏了。
+- **修复**：`src/host/analysis-config.js` 新增 `resolveDshHome(homeDir, env)`，优先级
+  **显式 homeDir > `$DSH_HOME`（空白视为未设）> `~/.dsh`**（与宿主 `dsh-home-paths` 一致，
+  支持 `~`/`~/` 展开）；
+  `analysisOverridePath()` 永远返回绝对路径，`saveAnalysisConfig` 不再有 home 为空分支。
+  保存、测试连接、恢复继承、清空解析缓存因此在没有环境变量时也可用。
+- **测试**：`test/unit/analysis-config.test.js` 增加默认 home 解析（显式 > env > 家目录、
+  空白 env 回退）与「没有 DSH_HOME 时保存/读取/删除覆盖文件」用例。
+
+### 新增（节点内容质量：标题、摘要与过程旁白）
+
+- 新增纯函数模块 `src/core/quality.js`：`stripNarrationLead`（反复剥 So/But/Also/所以/但是/
+  接下来等旁白前缀）、`truncateAtBoundary`（优先标点/空格边界截断，避免英文单词或中文词组
+  被切成半截）、`cleanNodeTitle`（去 markdown/类型标签/引号、冒号左右侧取舍、首字母大写）、
+  `cleanNodeSummary`（与标题相同留空；标题是摘要截断前缀时只留增量）、`isSelfInstruction`
+  （Read the file / Let me … / Final answer / This gives evidence of… 等自我指令与纯 meta 旁白）。
+- `select.js`：`classifyClaim` 对带 may/might/likely 等模态词且无强结论信号的句子下调 conclusion、
+  上调 hypothesis（修「The running dsh web server may have been started before…」被当成结论）；
+  `isProcessNarration` 与质量门复用 `isSelfInstruction`，显式「假设：/证据：」标签不误伤。
+- `extract.js`：`#collectClaims` 对**所有 kind** 过滤自我指令/过程旁白（此前只挡 question/hypothesis）；
+  `#flushClaims` / `thoughtTitle` / `conclusionTitle` / `cleanSectionTitle` / `#applyLlmClaims`
+  统一改用标题/摘要清理，标题不再从词中间硬切，摘要不再与标题重复。
+- **测试**：新增 `test/unit/quality.test.js`（前缀剥离、边界截断、标题清理、摘要去重、
+  自我指令正反例、模态句改判、extract 端到端），并补 quality.js 到 `npm run check`。
+- **旧图一次性清理**：`hygiene.js` 新增 `planLegacyNoiseCleanup`，首次打开旧图时给
+  「标题与摘要都只是 Final answer / Let me… / Read the…」的自动叶节点加
+  `archived/auto-curated/quality-noise` 标签（不删除，open/key/blocker/有子节点/人工项不动）；
+  树视图默认隐藏 `archived` 节点，工具与快照仍可读取。可用配置 `archiveNoiseNodes:false` 关闭。
+
+### 新增（树生成进度动画）
+
+- **初次加载骨架树**：读取快照时先显示带枝干的骨架树——枝干逐条绘制、占位卡片微光浮现，
+  替换原来只有一句「正在读取研究图…」的空态；仍保留该文案与 reduced-motion 降级。
+- **新节点生长**：修复 `freshIds` 传入 `TreeCanvas` 却从未接线的问题（`data-new` 与
+  `.et-card-newdot` 此前是死代码）。现在新节点显示绿色角标、卡片呼吸光圈与枝干生长动画，
+  12 秒后自动收敛；新增节点所在祖先链会自动展开，保证生长可见。
+- **生成进度条**：工具栏下新增状态条——有新增时显示「研究图生成中 · 本轮新增 N 个节点」+ 扫光进度，
+  空闲时显示「已同步 · 节点 N · 待办 M」；新节点对应树边与跨轮关系边同时淡入。
+- 动画都走 CSS keyframes，无新依赖；`prefers-reduced-motion` 下全部关闭。
+
+### 验证
+
+- `npm test`：**244 项全过（13 suites）**，新增 quality 7 项、analysis-config 2 项与
+  `planLegacyNoiseCleanup` 1 项。
+- `npm run check`：`src/index.js`、`lib/client.js`、`quality.js`、`select.js`、`extract.js`、
+  `service.js`、`analysis-config.js` 等语法检查通过。
+- 前端为手写 bundle，`node --check lib/client.js` 与 client 契约测试 13 项通过。
+- 已知：运行中的 `dsh web` 只热重载 `cordis.patch.yml`，不重载插件源码；后端修复需重启
+  `dsh web` 后生效（前端 bundle 会在页面刷新时重新加载）。
+
+## 0.32.0 — 2026-11-05
+
+### 新增（大模型配置可写 + AI 面板路由信息）
+
+- **本地模型覆盖**：新增 `src/host/analysis-config.js`，把设置页选择的 provider/model 与
+  `maxInputChars` / `maxOutputTokens` / `timeoutMs` / `cacheTtlMs` 写到
+  `$DSH_HOME/explore-tree/analysis.json`（原子写，不含密钥）；读取/归一化/合并为纯函数，
+  解析优先级 **本地覆盖 > analysis.* > llm.***，本地路由只配一半时不静默回退。
+- **HTTP 端点**：`GET/POST /explore-tree/analysis-config`（读取、保存、`reset` 恢复继承）、
+  `POST /explore-tree/analysis-test`（最小连通性请求）、`POST /explore-tree/analysis-cache`
+  （按工作区或全部清空）；统一校验 Origin，错误码 `empty_config` / `route_incomplete` /
+  `home_unavailable` / `llm_test_failed`。
+- **设置页模型路由卡**：显示当前生效路由、来源（本地覆盖 / analysis.* / 继承 llm.*）与是否完整；
+  provider 下拉来自宿主 `listProviders()`，model 下拉来自 `listModels()`（未上报可手输）；
+  四个预算输入；保存、测试连接、恢复继承、清空解析缓存均带 busy/错误/成功提示。
+- **AI 面板**：头部显示当前模型路由与来源；解析结果新增「复制 Markdown」；未配置时引导到
+  「设置 → 研究轨迹 的 AI 解析」。
+- **测试**：新增 `test/unit/analysis-config.test.js`（sanitize 范围、合并优先级、不完整路由、
+  覆盖文件读写/删除/损坏回退）；host 增加配置读取/保存/测试/恢复与跨站 403 用例；client 设置页
+  断言补充「模型路由」「正在读取宿主模型路由…」。
+- 文档：README §3.3/§3.4/§6 更新路由优先级、本地覆盖与新增端点；design 补 v0.32 组件说明。
+
+### 验证
+
+- `npm test`：234 项全过（13 suites）。
+- `node --check lib/client.js`、`npm run check` 通过。
+- 静态预览检查设置页模型路由卡在 1080px 两列网格下的排版，以及 AI 面板路由信息与复制按钮。
+
 ## 0.31.0 — 2026-11-05
 
 ### 新增（大模型解析 + 设置页 + 简报预算）

@@ -62,6 +62,13 @@ function label(node) {
     return `${node.id} [${node.kind}/${node.status}] ${truncate(node.title, 90)}`;
 }
 
+/** 同一父节点下直接子节点之间的 relationship 边数（两端都在该层才计数）。 */
+function childLayerRelationCount(state, parentId) {
+    const ids = new Set(childrenOf(state, parentId).map((node) => node.id));
+    if (ids.size === 0) return 0;
+    return state.edges.filter((edge) => ids.has(edge.from) && ids.has(edge.to)).length;
+}
+
 function nearestTopicOf(state, nodeId) {
     let cursor = state.nodes.get(nodeId);
     const seen = new Set();
@@ -265,6 +272,13 @@ function collectGaps(state, node, options = {}) {
         if (isDigestStale(state, node)) add('DIGEST_STALE', '主题摘要已过期：子节点变化后没有重算 digest。');
         if (typeof node.owner !== 'string' || node.owner === '') add('TOPIC_UNOWNED', '主题未认领：多 agent 场景先用 assign 划写域。');
     }
+    const layerRelations = childLayerRelationCount(state, node.id);
+    if (node.kind !== 'goal' && children.length >= 5 && layerRelations === 0) {
+        add('CHILDREN_UNCOUPLED', `当前节点有 ${children.length} 个并列子节点，但层内没有关系边：先综合成一个 decision/conclusion、拆成子主题，或用 link 连起来；不要继续平铺。`);
+    }
+    if (node.kind !== 'goal' && children.length >= 8) {
+        add('NODE_WIDE', `当前节点直接子节点 ${children.length} 个，超过建议宽度 8：先收束/拆分再新增。`);
+    }
     if (node.kind === 'question' && !children.some((child) => child.kind === 'hypothesis')) {
         add('QUESTION_NO_HYPOTHESIS', '问题还没有候选假设：先写至少一条可证伪的解释。');
     }
@@ -414,6 +428,22 @@ function localSuggestions(state, focus, children, options = {}) {
             command: `explore_tree_record add parentId=${focus.id} kind=conclusion title="<结论>" summary="<依据>"`,
         });
     }
+    if (focus.kind !== 'goal' && children.length >= 5 && childLayerRelationCount(state, focus.id) === 0) {
+        suggestions.push({
+            type: 'couple',
+            targetId: children[0].id,
+            reason: `${focus.id} 有 ${children.length} 个并列子节点，层内没有关系边：先判断它们是互相支持、反驳还是细化，用 link 连起来，再综合成一个 decision/conclusion。`,
+            command: `explore_tree_record link from=${children[0].id} to=${children[1].id} edgeKind=supports`,
+        });
+    }
+    if (focus.kind !== 'goal' && children.length >= 8 && focus.parentId !== null && focus.parentId !== undefined) {
+        suggestions.push({
+            type: 'synthesize',
+            targetId: focus.id,
+            reason: `当前节点直接子节点 ${children.length} 个，层宽过大：把同层结论综合成一个 decision/conclusion 挂到上一层 ${focus.parentId}，再 close 被收束的分支。`,
+            command: `explore_tree_record add parentId=${focus.parentId} kind=decision title="综合：<同层 ${children.length} 个分支>" summary="<依据与取舍>"`,
+        });
+    }
     if (topic !== null) {
         const lease = leaseStatus(topic);
         if (lease === 'unowned' || lease === 'expired') {
@@ -488,7 +518,7 @@ export function computeWalk(state, options = {}) {
             next,
             suggestions: [next],
             topic: null,
-            stats: { subtreeNodes: 0, openNodes: 0, openLeaves: 0, byKind: {}, maxDepth: 0, evidence: 0, conclusions: 0, decisions: 0, children: 0, width: 0 },
+            stats: { subtreeNodes: 0, openNodes: 0, openLeaves: 0, byKind: {}, maxDepth: 0, evidence: 0, conclusions: 0, decisions: 0, children: 0, width: 0, layerRelations: 0, uncoupled: false },
             generatedAt: new Date().toISOString(),
         };
     }
@@ -516,6 +546,7 @@ export function computeWalk(state, options = {}) {
     const openLeaves = collectOpenLeaves(state, focus.id, limit);
     const topic = nearestTopicOf(state, focus.id);
     const gaps = collectGaps(state, focus, options);
+    const layerRelations = childLayerRelationCount(state, focus.id);
     const next = nextOf(state, focus, children);
     const suggestions = localSuggestions(state, focus, children, options);
     const maxDepth = Math.max(0, ...subtreeIds(state, focus.id).map((id) => pathToRoot(state, id).length - path.length));
@@ -541,6 +572,8 @@ export function computeWalk(state, options = {}) {
             decisions: counts.byKind.decision ?? 0,
             children: children.length,
             width: children.length,
+            layerRelations,
+            uncoupled: children.length >= 5 && layerRelations === 0,
         },
         generatedAt: new Date().toISOString(),
     };
@@ -555,6 +588,12 @@ export function renderWalk(result) {
     const lines = [];
     lines.push(`沿树展开：${label(focus)}（子树 ${result.stats.subtreeNodes} 节点 / 未决 ${result.stats.openNodes}）`);
     lines.push(`路径：${result.path.map((node) => `${node.id}:${node.kind}`).join(' > ')}`);
+    lines.push(`写入光标：${focus.id}「${truncate(focus.title, 50)}」；下一步 add 省略 parentId 默认挂到这里。`);
+    if (focus.kind !== 'goal' && result.stats.width >= 5 && (result.stats.layerRelations === 0 || result.stats.width >= 8)) {
+        lines.push(result.stats.layerRelations === 0
+            ? `⚠ 并列宽度 ${result.stats.width} · 层内关系 0：先综合/拆分/加 link，不要继续平铺。`
+            : `⚠ 并列宽度 ${result.stats.width} · 层内关系 ${result.stats.layerRelations}：仍然偏宽，先收束再新增。`);
+    }
     if (focus.summaryHint !== '') lines.push(`摘要：${focus.summaryHint}`);
     if (result.parent !== null) lines.push(`父级：${label(result.parent)}`);
     if (result.siblings.length > 0) {
@@ -605,7 +644,7 @@ export function renderWalk(result) {
             if (item.command) lines.push(`    ${item.command}`);
         }
     }
-    lines.push(`统计：节点 ${result.stats.subtreeNodes} / 未决 ${result.stats.openNodes} / 未决叶 ${result.stats.openLeaves} / 证据 ${result.stats.evidence} / 结论 ${result.stats.conclusions} / 决策 ${result.stats.decisions} / 最大深度 ${result.stats.maxDepth}`);
+    lines.push(`统计：节点 ${result.stats.subtreeNodes} / 未决 ${result.stats.openNodes} / 未决叶 ${result.stats.openLeaves} / 证据 ${result.stats.evidence} / 结论 ${result.stats.conclusions} / 决策 ${result.stats.decisions} / 最大深度 ${result.stats.maxDepth} / 层宽 ${result.stats.width} / 层内关系 ${result.stats.layerRelations}`);
     const text = lines.join('\n');
     return text.length <= 6000 ? text : `${text.slice(0, 5999)}…`;
 }

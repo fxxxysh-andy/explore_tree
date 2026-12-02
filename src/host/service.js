@@ -16,13 +16,14 @@ import { GraphRegistry } from '../core/store.js';
 import { canonicalWorkspaceRoot, workspaceName } from '../core/paths.js';
 import { graphStats } from '../core/graph.js';
 import { computeFrontier } from '../core/frontier.js';
-import { collectOpenItems } from '../core/hygiene.js';
+import { collectOpenItems, planLegacyNoiseCleanup } from '../core/hygiene.js';
 import { inferCloseReason, phaseOf, statusDigest } from '../core/status.js';
 import { ResearchExtractor, classifySectionKind, splitAnswerSections } from '../core/extract.js';
 import { fingerprint, normalizeKey } from '../core/fingerprint.js';
 import { renderBrief, renderBriefDelta, snapshotBriefState } from '../core/trunk.js';
 import { extractConfigOf } from './config.js';
-import { callLlmText, extractClaimsWithLlm, summarizeTopicWithLlm } from './llm.js';
+import { analysisOverridePath, mergeAnalysisSettings, sanitizeAnalysisOverride, writeAnalysisOverride, removeAnalysisOverride, readAnalysisOverride } from './analysis-config.js';
+import { callLlmText, chooseGoalWithLlm, extractClaimsWithLlm, planTurnWithLlm, summarizeTopicWithLlm } from './llm.js';
 import { ANALYSIS_SYSTEM_PROMPT, buildAnalysisInput, buildAnalysisPrompt, parseAnalysisResponse } from '../core/analyze.js';
 import { finishSession, translateSessionEvent } from './translate.js';
 
@@ -63,6 +64,57 @@ class AnalysisError extends Error {
         this.status = status;
         this.code = code;
     }
+}
+
+/** 读取 JSON 请求体；限制体积，测试里的假 req 可直接带 body 对象。 */
+function readJsonBody(req, limit = 64 * 1024) {
+    if (req !== null && typeof req === 'object' && req.body !== undefined) {
+        if (typeof req.body === 'string') {
+            try {
+                return Promise.resolve(req.body.trim() === '' ? {} : JSON.parse(req.body));
+            } catch {
+                return Promise.reject(new AnalysisError('请求体不是合法 JSON', 400, 'invalid_json'));
+            }
+        }
+        return Promise.resolve(req.body !== null && typeof req.body === 'object' ? req.body : {});
+    }
+    if (req === null || typeof req !== 'object' || typeof req.on !== 'function') return Promise.resolve({});
+    return new Promise((resolve, reject) => {
+        let size = 0;
+        const chunks = [];
+        let settled = false;
+        const fail = (error) => {
+            if (settled) return;
+            settled = true;
+            reject(error);
+        };
+        req.on('data', (chunk) => {
+            if (settled) return;
+            size += chunk.length;
+            if (size > limit) {
+                fail(new AnalysisError('请求体过大', 413, 'body_too_large'));
+                req.destroy?.();
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on('end', () => {
+            if (settled) return;
+            settled = true;
+            const text = Buffer.concat(chunks).toString('utf8').trim();
+            if (text === '') {
+                resolve({});
+                return;
+            }
+            try {
+                const parsed = JSON.parse(text);
+                resolve(parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {});
+            } catch {
+                reject(new AnalysisError('请求体不是合法 JSON', 400, 'invalid_json'));
+            }
+        });
+        req.on('error', (error) => fail(error));
+    });
 }
 
 function clipSummary(text, max = 2000) {
@@ -135,6 +187,7 @@ export class ResearchTraceService {
         this.repairedRoots = new Set();
         this.expandedRoots = new Set();
         this.mergedStepRoots = new Set();
+        this.noiseArchivedRoots = new Set();
         /** sessionId → 是否已尝试过历史回放（无论成功与否，避免反复扫描）。 */
         this.backfilledSessions = new Set();
         /** @type {Array<{root: string, name: string, lastSeen: string, nodes: number}>|null} 全局工作区索引缓存 */
@@ -154,6 +207,9 @@ export class ResearchTraceService {
         this.analysisCache = new Map();
         /** root(lowercase) → Promise，合并并发请求，避免重复扣费。 */
         this.analysisInflight = new Map();
+        /** 设置页写入的本地覆盖（懒加载；只存 provider/model 与预算，不存密钥）。 */
+        this.analysisOverride = null;
+        this.analysisOverrideLoaded = false;
     }
 
     /**
@@ -201,6 +257,10 @@ export class ResearchTraceService {
         for (const extractor of this.extractors.values()) {
             extractor.setLlmExtract((payload) => this.runLlmExtract(payload));
             extractor.setDigestWriter((payload) => this.runLlmDigest(payload));
+            extractor.setSemanticPlanner({
+                goal: (payload) => this.runSemanticGoal(payload),
+                turn: (payload) => this.runSemanticTurn(payload),
+            });
         }
     }
 
@@ -229,25 +289,201 @@ export class ResearchTraceService {
         });
     }
 
+
+    /**
+     * 语义建树的路由。必须显式打开 llm.enabled 才会启用，避免只配置「AI 解析」
+     * 就悄悄产生自动建树调用。provider/model 优先取 llm.*，未配置时回落到
+     * 「AI 解析」设置页已保存的路由。
+     */
+    #semanticRoute() {
+        if (this.llmRuntime === null) return null;
+        if (this.config.llm?.primary !== true || this.config.llm?.enabled !== true) return null;
+        const settings = this.analysisSettings();
+        const provider = this.config.llm.provider ?? settings.provider;
+        const model = this.config.llm.model ?? settings.model;
+        if (typeof provider !== 'string' || provider === ''
+            || typeof model !== 'string' || model === '') return null;
+        return {
+            provider,
+            model,
+            maxInputChars: Math.max(2000, Math.min(40000, settings.maxInputChars ?? this.config.llm.maxInputChars ?? 12000)),
+            timeoutMs: Math.max(5000, Math.min(120000, settings.timeoutMs ?? this.config.llm.timeoutMs ?? 60000)),
+            maxOutputTokens: Math.max(512, Math.min(4000, settings.maxOutputTokens ?? this.config.llm.maxOutputTokens ?? 1600)),
+        };
+    }
+
+    /** 供提取器调用：语义模型选择/新建研究目标。未配置路由时返回 null，由确定性逻辑兜底。 */
+    async runSemanticGoal(payload) {
+        const route = this.#semanticRoute();
+        if (route === null) return null;
+        const goals = Array.isArray(payload?.goals) ? payload.goals : [];
+        return chooseGoalWithLlm({
+            llm: this.llmRuntime,
+            config: { ...route, maxOutputTokens: Math.min(route.maxOutputTokens, 800) },
+            text: payload?.text ?? '',
+            goals,
+        });
+    }
+
+    /** 供提取器调用：轮末语义建树计划。未配置路由时返回 null，由确定性提取兜底。 */
+    async runSemanticTurn(payload) {
+        const route = this.#semanticRoute();
+        if (route === null) return null;
+        return planTurnWithLlm({
+            llm: this.llmRuntime,
+            config: { ...route, maxClaims: this.config.llm?.planMaxNodes ?? 12 },
+            payload,
+        });
+    }
+
     // ───────────────────── 研究图解析（手动触发，独立于自动提取） ─────────────────────
 
-    /** analysis 配置与 llm 路由的合并视图；analysis 自己配了 provider/model 就成对使用。 */
+    /** 本地覆盖文件路径（$DSH_HOME 或 ~/.dsh 下的 explore-tree/analysis.json）。 */
+    #analysisOverridePath() {
+        return analysisOverridePath();
+    }
+
+    #loadAnalysisOverride() {
+        if (this.analysisOverrideLoaded) return;
+        this.analysisOverrideLoaded = true;
+        const filePath = this.#analysisOverridePath();
+        this.analysisOverride = filePath === null ? null : readAnalysisOverride(filePath);
+    }
+
+    /** analysis 配置、本地覆盖与 llm 路由的合并视图。 */
     analysisSettings() {
-        const own = this.config.analysis ?? {};
-        const llm = this.config.llm ?? {};
-        const selfConfigured = (typeof own.provider === 'string' && own.provider !== '')
-            || (typeof own.model === 'string' && own.model !== '');
-        const provider = selfConfigured ? own.provider : llm.provider;
-        const model = selfConfigured ? own.model : llm.model;
+        this.#loadAnalysisOverride();
+        return mergeAnalysisSettings(this.config, this.analysisOverride);
+    }
+
+    /** 给 UI 的配置视图；来源与各层原值都保留，便于设置页解释「为什么是这个模型」。 */
+    #analysisConfigView(settings) {
         return {
-            enabled: own.enabled !== false,
-            provider: typeof provider === 'string' && provider !== '' ? provider : undefined,
-            model: typeof model === 'string' && model !== '' ? model : undefined,
-            maxInputChars: Number.isFinite(own.maxInputChars) ? own.maxInputChars : 12000,
-            timeoutMs: Number.isFinite(own.timeoutMs) ? own.timeoutMs : 60000,
-            maxOutputTokens: Number.isFinite(own.maxOutputTokens) ? own.maxOutputTokens : 1600,
-            cacheTtlMs: Number.isFinite(own.cacheTtlMs) ? own.cacheTtlMs : 600000,
+            enabled: settings.enabled,
+            configured: settings.configured,
+            provider: settings.provider ?? null,
+            model: settings.model ?? null,
+            source: settings.source,
+            maxInputChars: settings.maxInputChars,
+            maxOutputTokens: settings.maxOutputTokens,
+            timeoutMs: settings.timeoutMs,
+            cacheTtlMs: settings.cacheTtlMs,
+            inherited: settings.inherited,
+            plugin: settings.plugin,
+            override: settings.override,
         };
+    }
+
+    #availableProviders() {
+        if (this.llmRuntime === null || typeof this.llmRuntime.listProviders !== 'function') return [];
+        try {
+            const list = this.llmRuntime.listProviders();
+            if (!Array.isArray(list)) return [];
+            return list
+                .filter((item) => item !== null && typeof item === 'object' && typeof item.id === 'string' && item.id !== '')
+                .map((item) => ({ id: item.id, name: typeof item.name === 'string' && item.name !== '' ? item.name : item.id }));
+        } catch {
+            return [];
+        }
+    }
+
+    async #availableModels(provider) {
+        if (this.llmRuntime === null || typeof this.llmRuntime.listModels !== 'function' || typeof provider !== 'string' || provider === '') return [];
+        try {
+            const list = await this.llmRuntime.listModels(provider);
+            if (!Array.isArray(list)) return [];
+            return list
+                .filter((item) => item !== null && typeof item === 'object' && typeof item.id === 'string' && item.id !== '')
+                .map((item) => ({
+                    id: item.id,
+                    name: typeof item.name === 'string' && item.name !== '' ? item.name : item.id,
+                    description: typeof item.description === 'string' ? item.description : '',
+                }));
+        } catch {
+            return [];
+        }
+    }
+
+    /**
+     * 设置页读取：当前配置、可用 provider 与指定 provider 的模型列表。
+     * 不触发模型调用。
+     */
+    async getAnalysisConfig(preferredProvider) {
+        const settings = this.analysisSettings();
+        const providers = this.#availableProviders();
+        const provider = typeof preferredProvider === 'string' && preferredProvider !== ''
+            ? preferredProvider
+            : (settings.provider ?? '');
+        const models = provider === '' ? [] : await this.#availableModels(provider);
+        return {
+            config: this.#analysisConfigView(settings),
+            providers,
+            models,
+            llmAvailable: this.llmRuntime !== null,
+        };
+    }
+
+    /** 保存设置页提交的覆盖；action=reset 时删除覆盖并恢复继承。 */
+    async saveAnalysisConfig(patch = {}) {
+        const filePath = this.#analysisOverridePath();
+        if (patch !== null && typeof patch === 'object' && patch.action === 'reset') {
+            if (filePath !== null) await removeAnalysisOverride(filePath);
+            this.analysisOverride = null;
+            this.analysisOverrideLoaded = true;
+            this.analysisCache.clear();
+            return this.getAnalysisConfig();
+        }
+        const clean = sanitizeAnalysisOverride(patch);
+        if (clean === null) throw new AnalysisError('没有可保存的配置', 400, 'empty_config');
+        if ((clean.provider === undefined) !== (clean.model === undefined)) {
+            throw new AnalysisError('provider 与 model 需要同时填写，或同时留空以继承插件配置', 400, 'route_incomplete');
+        }
+        await writeAnalysisOverride(filePath, clean);
+        this.analysisOverride = clean;
+        this.analysisOverrideLoaded = true;
+        this.analysisCache.clear();
+        return this.getAnalysisConfig(clean.provider);
+    }
+
+    /** 用一条最小请求验证路由是否可用（设置页「测试连接」）。 */
+    async testAnalysisRoute(input = {}) {
+        const settings = this.analysisSettings();
+        const provider = typeof input.provider === 'string' && input.provider.trim() !== '' ? input.provider.trim() : settings.provider;
+        const model = typeof input.model === 'string' && input.model.trim() !== '' ? input.model.trim() : settings.model;
+        if (this.llmRuntime === null || typeof this.llmRuntime.prepareCall !== 'function') {
+            throw new AnalysisError('宿主未注入可用的 llm 服务', 503, 'llm_unavailable');
+        }
+        if (typeof provider !== 'string' || provider === '' || typeof model !== 'string' || model === '') {
+            throw new AnalysisError('请先选择 provider 与 model', 400, 'llm_not_configured');
+        }
+        const started = Date.now();
+        try {
+            await callLlmText({
+                llm: this.llmRuntime,
+                provider,
+                model,
+                prompt: '只回复 OK，不要解释。',
+                system: '你是连通性检查器，只输出 OK。',
+                maxTokens: 16,
+                timeoutMs: Math.min(settings.timeoutMs, 30000),
+                purpose: 'explore-tree-analysis-test',
+            });
+        } catch (error) {
+            throw new AnalysisError('模型连接失败：' + (error instanceof Error ? error.message : String(error)), 502, 'llm_test_failed');
+        }
+        return { provider, model, tookMs: Date.now() - started };
+    }
+
+    /** 清空解析缓存（可按工作区）；设置页在换模型后使用。 */
+    clearAnalysisCache(root) {
+        const before = this.analysisCache.size;
+        if (typeof root === 'string' && root !== '') {
+            const canonical = canonicalWorkspaceRoot(root) ?? root;
+            this.analysisCache.delete(canonical.toLowerCase());
+        } else {
+            this.analysisCache.clear();
+        }
+        return { removed: before - this.analysisCache.size };
     }
 
     /** GET 状态：只读配置与缓存，不触发模型调用。 */
@@ -257,9 +493,11 @@ export class ResearchTraceService {
         const cached = this.analysisCache.get(key);
         return {
             enabled: settings.enabled,
-            configured: settings.provider !== undefined && settings.model !== undefined,
+            configured: settings.configured,
             provider: settings.provider ?? null,
             model: settings.model ?? null,
+            source: settings.source,
+            config: this.#analysisConfigView(settings),
             cachedAt: cached !== undefined ? new Date(cached.at).toISOString() : null,
             analysis: cached !== undefined ? cached.result.analysis : null,
             meta: cached !== undefined ? { ...cached.result.meta, cached: true } : null,
@@ -380,6 +618,7 @@ export class ResearchTraceService {
         await this.#repairOrphanSteps(store);
         await this.#expandLegacyAnswers(store);
         await this.#mergeDuplicateSteps(store);
+        await this.#archiveLegacyNoise(store);
         return { root, store };
     }
 
@@ -396,6 +635,8 @@ export class ResearchTraceService {
                 logger: this.logger,
                 llmExtract: (payload) => this.runLlmExtract(payload),
                 digestWriter: (payload) => this.runLlmDigest(payload),
+                semanticGoal: (payload) => this.runSemanticGoal(payload),
+                semanticTurn: (payload) => this.runSemanticTurn(payload),
             });
             this.extractors.set(key, extractor);
         }
@@ -435,6 +676,7 @@ export class ResearchTraceService {
             await this.#repairOrphanSteps(store);
             await this.#expandLegacyAnswers(store);
             await this.#mergeDuplicateSteps(store);
+            await this.#archiveLegacyNoise(store);
             const extractor = this.extractorFor(store);
             for (const normalized of events) await extractor.handle(normalized);
             if (event?.type === 'session/end' || event?.type === 'session/end-seed') {
@@ -472,6 +714,7 @@ export class ResearchTraceService {
             await this.#repairOrphanSteps(store);
             await this.#expandLegacyAnswers(store);
             await this.#mergeDuplicateSteps(store);
+            await this.#archiveLegacyNoise(store);
             const extractor = this.extractorFor(store);
             const cursor = { turn: 0, lastUserText: '', toolCalls: new Map() };
             // 只回放最近一段：非常长的会话留给增量事件，避免进入会话时卡住。
@@ -725,6 +968,38 @@ export class ResearchTraceService {
     }
 
     /**
+     * 修复历史图：旧版提取器把「Final answer」「Let me read…」这类纯自我指令写成
+     * conclusion/note 叶节点，在树里完全没有信息量。一次性给它们加 archived/
+     * quality-noise 标签（不删除，工具仍可读取），前端从树与主干视图隐藏。
+     * 人工节点、key/blocker、open 节点、有子节点的结构节点都不动。
+     */
+    async #archiveLegacyNoise(store) {
+        if (this.config.archiveNoiseNodes === false) return;
+        const key = store.root.toLowerCase();
+        if (this.noiseArchivedRoots.has(key)) return;
+        this.noiseArchivedRoots.add(key);
+        try {
+            const state = store.state;
+            if (state === null) return;
+            const migrated = Array.isArray(state.meta?.migrations) ? state.meta.migrations : [];
+            if (migrated.includes('archive-noise-nodes')) return;
+            const plan = planLegacyNoiseCleanup(state);
+            for (const change of plan.changes) {
+                await store.apply({ t: 'updateNode', id: change.id, patch: { tags: change.tags } });
+            }
+            await store.apply({
+                t: 'meta',
+                meta: { migrations: [...new Set([...migrated, 'archive-noise-nodes'])] },
+            });
+            if (plan.changes.length > 0) {
+                this.logger.log?.(`[explore-tree] 已归档 ${plan.changes.length} 个纯过程旁白叶节点（Final answer/Let me…）`);
+            }
+        } catch (error) {
+            this.logger.warn?.(`[explore-tree] 旧图过程旁白归档失败：${error instanceof Error ? error.message : String(error)}`);
+        }
+    }
+
+    /**
      * 研究简报：工作区已有 goal 时返回完整简报；已有上次快照时只返回增量（≤400 字）。
      * 不创建 store（peek），避免只是打开面板就生成新图文件。
      *
@@ -808,6 +1083,7 @@ export class ResearchTraceService {
         await this.#repairOrphanSteps(store);
         await this.#expandLegacyAnswers(store);
         await this.#mergeDuplicateSteps(store);
+        await this.#archiveLegacyNoise(store);
         const state = await store.current();
         await this.#touchIndex(store.root, workspaceName(store.root), state.nodes.size);
         const focusId = typeof options.focusId === 'string' && state.nodes.has(options.focusId)
@@ -975,6 +1251,66 @@ export class ResearchTraceService {
             }
             const url = new URL(req.url ?? '/', 'http://localhost');
             const pathname = url.pathname.replace(/\/+$/u, '');
+            if (pathname === '/explore-tree/analysis-config') {
+                if (!isTrustedOrigin(req)) {
+                    sendJson(res, 403, { ok: false, error: 'forbidden origin' });
+                    return;
+                }
+                if (req.method === 'GET') {
+                    sendJson(res, 200, { ok: true, ...(await this.getAnalysisConfig(url.searchParams.get('provider') ?? undefined)) });
+                    return;
+                }
+                if (req.method === 'POST') {
+                    try {
+                        const body = await readJsonBody(req);
+                        sendJson(res, 200, { ok: true, ...(await this.saveAnalysisConfig(body)) });
+                    } catch (error) {
+                        if (error instanceof AnalysisError) {
+                            sendJson(res, error.status, { ok: false, error: error.message, code: error.code });
+                            return;
+                        }
+                        throw error;
+                    }
+                    return;
+                }
+                sendJson(res, 405, { ok: false, error: 'method not allowed' });
+                return;
+            }
+            if (pathname === '/explore-tree/analysis-test') {
+                if (!isTrustedOrigin(req)) {
+                    sendJson(res, 403, { ok: false, error: 'forbidden origin' });
+                    return;
+                }
+                if (req.method !== 'POST') {
+                    sendJson(res, 405, { ok: false, error: 'method not allowed' });
+                    return;
+                }
+                try {
+                    const body = await readJsonBody(req);
+                    sendJson(res, 200, { ok: true, ...(await this.testAnalysisRoute(body)) });
+                } catch (error) {
+                    if (error instanceof AnalysisError) {
+                        sendJson(res, error.status, { ok: false, error: error.message, code: error.code });
+                        return;
+                    }
+                    throw error;
+                }
+                return;
+            }
+            if (pathname === '/explore-tree/analysis-cache') {
+                if (!isTrustedOrigin(req)) {
+                    sendJson(res, 403, { ok: false, error: 'forbidden origin' });
+                    return;
+                }
+                if (req.method !== 'POST') {
+                    sendJson(res, 405, { ok: false, error: 'method not allowed' });
+                    return;
+                }
+                const body = await readJsonBody(req);
+                const result = this.clearAnalysisCache(typeof body.workspace === 'string' ? body.workspace : undefined);
+                sendJson(res, 200, { ok: true, ...result });
+                return;
+            }
             if (pathname === '/explore-tree/analyze') {
                 if (!isTrustedOrigin(req)) {
                     sendJson(res, 403, { ok: false, error: 'forbidden origin' });
@@ -1046,7 +1382,10 @@ export class ResearchTraceService {
                 return;
             }
             if (pathname === '/explore-tree/health') {
-                sendJson(res, 200, { ok: true, opened: this.registry.list().length, version: 1 });
+                const semantic = this.llmRuntime !== null
+                    && this.config.llm?.enabled === true
+                    && this.config.llm?.primary === true;
+                sendJson(res, 200, { ok: true, opened: this.registry.list().length, version: 1, semantic });
                 return;
             }
             sendJson(res, 404, { ok: false, error: 'not found' });

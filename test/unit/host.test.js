@@ -120,6 +120,26 @@ describe('translateSessionEvent', () => {
         assert.equal(out[6].aborted, false);
     });
 
+    it('subagent/descriptor 翻译成 session.subagent，label 为空时不输出', () => {
+        const runtime = { turn: 2, lastUserText: '' };
+        const events = translateSessionEvent({ id: 's-sub' }, {
+            type: 'subagent/descriptor',
+            data: { turn: 2, label: '  加固 graph.lock 瞬时错误重试  ', mode: 'explore', agentProvider: 'anthropic' },
+        }, runtime);
+        assert.equal(events.length, 1);
+        assert.equal(events[0].type, 'session.subagent');
+        assert.equal(events[0].sessionId, 's-sub');
+        assert.equal(events[0].label, '加固 graph.lock 瞬时错误重试');
+        assert.equal(events[0].mode, 'explore');
+        assert.equal(events[0].provider, 'anthropic');
+
+        const skipped = translateSessionEvent({ id: 's-sub' }, {
+            type: 'subagent/descriptor',
+            data: { label: '   ' },
+        }, runtime);
+        assert.equal(skipped.length, 0);
+    });
+
     it('工具错误与中断轮次会被标成失败', () => {
         const runtime = { turn: 0, lastUserText: '' };
         const session = { id: 's2' };
@@ -433,6 +453,99 @@ describe('ResearchTraceService', () => {
         }
     });
 
+
+    it('模型配置：读取路由、保存本地覆盖、测试连接与恢复继承', async () => {
+        const root = makeWorkspace();
+        const { ctx } = mockContext(root);
+        const service = new ResearchTraceService(ctx, normalizeConfig({
+            llm: { provider: 'host-p', model: 'host-m' },
+            analysis: { maxInputChars: 9000 },
+        }), silentLogger);
+        const testCalls = [];
+        service.attachLlm({
+            listProviders() {
+                return [{ id: 'deepseek', name: 'DeepSeek' }, { id: 'openai', name: 'OpenAI' }];
+            },
+            async listModels(provider) {
+                return provider === 'deepseek' ? [{ provider, id: 'deepseek-chat', name: 'DeepSeek Chat' }] : [];
+            },
+            async prepareCall(config) {
+                testCalls.push(config);
+                return {
+                    config,
+                    stream: async function* stream() {
+                        yield { type: 'finish', reason: { kind: 'stop' } };
+                    },
+                };
+            },
+        });
+        try {
+            const initial = await httpRequest(service, { method: 'GET', url: '/explore-tree/analysis-config' });
+            assert.equal(initial.status, 200);
+            assert.equal(initial.body.config.source, 'llm');
+            assert.equal(initial.body.config.provider, 'host-p');
+            assert.equal(initial.body.config.configured, true);
+            assert.equal(initial.body.providers.length, 2);
+
+            const models = await httpRequest(service, { method: 'GET', url: '/explore-tree/analysis-config?provider=deepseek' });
+            assert.equal(models.status, 200);
+            assert.equal(models.body.models[0].id, 'deepseek-chat');
+
+            const saved = await httpRequest(service, {
+                method: 'POST',
+                url: '/explore-tree/analysis-config',
+                body: { provider: 'deepseek', model: 'deepseek-chat', maxInputChars: 999999, timeoutMs: 15000 },
+            });
+            assert.equal(saved.status, 200);
+            assert.equal(saved.body.config.source, 'local');
+            assert.equal(saved.body.config.provider, 'deepseek');
+            assert.equal(saved.body.config.maxInputChars, 40000);
+            assert.equal(saved.body.config.timeoutMs, 15000);
+            assert.equal(fs.existsSync(path.join(process.env.DSH_HOME, 'explore-tree', 'analysis.json')), true);
+
+            const info = await httpRequest(service, {
+                method: 'GET',
+                url: '/explore-tree/analyze?workspace=' + encodeURIComponent(root),
+            });
+            assert.equal(info.status, 200);
+            assert.equal(info.body.source, 'local');
+            assert.equal(info.body.config.provider, 'deepseek');
+
+            const tested = await httpRequest(service, { method: 'POST', url: '/explore-tree/analysis-test', body: {} });
+            assert.equal(tested.status, 200);
+            assert.equal(tested.body.provider, 'deepseek');
+            assert.equal(testCalls.length, 1);
+
+            const incomplete = await httpRequest(service, {
+                method: 'POST',
+                url: '/explore-tree/analysis-config',
+                body: { provider: 'deepseek' },
+            });
+            assert.equal(incomplete.status, 400);
+            assert.equal(incomplete.body.code, 'route_incomplete');
+
+            const foreign = await httpRequest(service, {
+                method: 'POST',
+                url: '/explore-tree/analysis-config',
+                body: { provider: 'deepseek', model: 'deepseek-chat' },
+                headers: { origin: 'https://evil.example' },
+            });
+            assert.equal(foreign.status, 403);
+
+            const reset = await httpRequest(service, {
+                method: 'POST',
+                url: '/explore-tree/analysis-config',
+                body: { action: 'reset' },
+            });
+            assert.equal(reset.status, 200);
+            assert.equal(reset.body.config.source, 'llm');
+            assert.equal(reset.body.config.provider, 'host-p');
+            assert.equal(fs.existsSync(path.join(process.env.DSH_HOME, 'explore-tree', 'analysis.json')), false);
+        } finally {
+            await service.dispose();
+        }
+    });
+
     it('别名/短路径访问同一工作区时复用 canonical store', async () => {
         const root = makeWorkspace();
         const aliasParent = fs.mkdtempSync(path.join(os.tmpdir(), 'explore-tree-alias-'));
@@ -495,6 +608,73 @@ describe('ResearchTraceService', () => {
             assert.equal(found.ok, true);
             const state = await service.registry.get(root).then((store) => store.current());
             assert.equal(state.edges.length, 1);
+        } finally {
+            await service.dispose();
+        }
+    });
+
+    it('工具：焦点在 step 时默认挂回 topic，并阻止宽父节点继续平铺', async () => {
+        const root = makeWorkspace();
+        const { ctx } = mockContext(root);
+        const service = new ResearchTraceService(ctx, normalizeConfig({}), silentLogger);
+        try {
+            const session = makeSession('s-width', root);
+            const exec = { agent: { session } };
+            const [, recordTool] = buildToolDefinitions(service);
+            const goal = await recordTool.execute({ action: 'add', kind: 'goal', title: '宽度治理' }, exec);
+            const topic = await recordTool.execute({ action: 'add', parentId: goal.id, kind: 'topic', title: '并列分支' }, exec);
+            const step = await recordTool.execute({ action: 'add', parentId: topic.id, kind: 'step', title: '第 1 轮' }, exec);
+            assert.equal(step.ok, true);
+
+            const auto = await recordTool.execute({ action: 'add', kind: 'hypothesis', title: '默认父节点应上提到 topic' }, exec);
+            assert.equal(auto.ok, true);
+            const autoNode = (await (await service.registry.get(root)).current()).nodes.get(auto.id);
+            assert.equal(autoNode.parentId, topic.id, '焦点是 step 时必须挂到最近的 topic');
+
+            for (let index = 0; index < 8; index += 1) {
+                const question = await recordTool.execute({ action: 'add', parentId: topic.id, kind: 'question', title: `并列问题 ${index}` }, exec);
+                assert.equal(question.ok, true);
+            }
+            const blocked = await recordTool.execute({ action: 'add', parentId: topic.id, kind: 'question', title: '第 11 个并列问题' }, exec);
+            assert.equal(blocked.ok, false);
+            assert.equal(blocked.code, 'PARENT_TOO_WIDE');
+            assert.match(blocked.text, /allowWide: true/);
+
+            const forced = await recordTool.execute({ action: 'add', parentId: topic.id, kind: 'question', title: '批量导入', allowWide: true }, exec);
+            assert.equal(forced.ok, true, 'allowWide 只用于明确批量导入');
+
+            const wideChildren = Array.from({ length: 11 }, (_, index) => ({ kind: 'question', title: `批量子问题 ${index}` }));
+            const batchBlocked = await recordTool.execute({
+                action: 'add',
+                parentId: goal.id,
+                kind: 'topic',
+                title: '批量主题',
+                children: wideChildren,
+            }, exec);
+            assert.equal(batchBlocked.ok, false, '整批 children 也要受新建节点自身的宽度上限约束');
+            assert.equal(batchBlocked.code, 'BATCH_TOO_WIDE');
+            assert.match(batchBlocked.text, /一次挂 11 个子节点/);
+            const batchForced = await recordTool.execute({
+                action: 'add',
+                parentId: goal.id,
+                kind: 'topic',
+                title: '批量主题',
+                allowWide: true,
+                children: wideChildren,
+            }, exec);
+            assert.equal(batchForced.ok, true);
+            assert.equal(batchForced.children.length, 11);
+
+            const wideGoal = await recordTool.execute({ action: 'add', kind: 'goal', title: '旧图宽目标', parentId: '' }, exec);
+            for (let index = 0; index < 12; index += 1) {
+                const note = await recordTool.execute({ action: 'add', parentId: wideGoal.id, kind: 'note', title: `历史节点 ${index}` }, exec);
+                assert.equal(note.ok, true);
+            }
+            const topicRecovery = await recordTool.execute({ action: 'add', parentId: wideGoal.id, kind: 'topic', title: '恢复用主题' }, exec);
+            assert.equal(topicRecovery.ok, true, '宽 goal 仍要允许拆新 topic，否则旧图写不进去');
+            const leafBlocked = await recordTool.execute({ action: 'add', parentId: wideGoal.id, kind: 'question', title: '继续平铺' }, exec);
+            assert.equal(leafBlocked.ok, false);
+            assert.equal(leafBlocked.code, 'PARENT_TOO_WIDE');
         } finally {
             await service.dispose();
         }
@@ -568,6 +748,13 @@ describe('ResearchTraceService', () => {
             assert.match(walk.text, /沿树展开/);
             assert.match(walk.text, new RegExp(topic.id));
             assert.match(walk.text, /下一步：descend/);
+            assert.match(walk.text, new RegExp('写入光标：' + topic.id));
+
+            // 显式 walk 到某分支应移动会话写入光标；否则 add 会落回 walk 前的叶子焦点。
+            const afterWalk = await recordTool.execute({ action: 'add', kind: 'question', title: '沿树继续提问' }, exec);
+            assert.equal(afterWalk.ok, true);
+            const afterWalkState = await (await service.registry.get(root)).current();
+            assert.equal(afterWalkState.nodes.get(afterWalk.id).parentId, topic.id);
 
             const assigned = await recordTool.execute({ action: 'assign', id: topic.id, owner: 'agent-a', actor: 'agent-a' }, exec);
             assert.equal(assigned.ok, true);
@@ -1223,7 +1410,8 @@ describe('P1 轮首简报注入', () => {
             const withGoal = await service.injectBrief(decision, { session, turn: 1, step: 1 });
             assert.equal(withGoal.messages.length, 1);
             assert.match(withGoal.messages[0].content[0].text, /研究轨迹简报/);
-            assert.match(withGoal.messages[0].content[0].text, /主干：尚未建立/);
+            assert.match(withGoal.messages[0].content[0].text, /目标：没有主干的目标/);
+            assert.doesNotMatch(withGoal.messages[0].content[0].text, /尚未建立/, '无 topic 时不再输出固定的建主题提示');
         } finally {
             await service.dispose();
         }
@@ -1281,6 +1469,7 @@ function httpRequest(service, options) {
             method: options.method ?? 'GET',
             url: options.url,
             headers: options.headers ?? {},
+            body: options.body,
             socket: { remoteAddress: options.remoteAddress ?? '127.0.0.1' },
         };
         let body = '';

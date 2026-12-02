@@ -339,7 +339,7 @@ test('一轮会话自动生成 goal → step → action → conclusion', async (
     const session = state.sessions.get(SESSION);
     assert.equal(session.goalId, goal.id);
     assert.equal(session.turn, 1);
-    assert.equal(session.activeNodeId, step.id);
+    assert.equal(session.activeNodeId, goal.id, '轮末焦点回到语义层，不停在 step 时间桶');
 });
 
 test('泛化结论标题不建节点：结论：Fine 只留在轮次摘要', async (t) => {
@@ -911,6 +911,56 @@ test('autoSeedTopic：无 topic 时单轮想法达到阈值后自动建候选主
     assert.ok(nodes.some((node) => node.parentId === topic.id), '至少一个叶根挂在 topic 下');
 });
 
+test('subagent descriptor：goal 与自动 topic 使用宿主 label，不继承角色提示', async (t) => {
+    const { store, extractor } = setup(t);
+    const emit = (event) => extractor.handle({ sessionId: SESSION, ...event });
+    const label = '加固 graph.lock 瞬时错误重试';
+    await emit({ type: 'session.subagent', label, mode: 'explore', provider: 'anthropic' });
+    // 宿主顺序可能是 user.message 先于 turn.start；step 标题会带角色提示。
+    await emit({ type: 'user.message', turn: 1, sourceKind: 'user', text: '你是 code-auditor，负责审计并发安全。' });
+    await emit({ type: 'turn.start', turn: 1 });
+    await emit({
+        type: 'assistant.reasoning',
+        turn: 1,
+        step: 1,
+        text: [
+            '假设：瞬时 ENOENT 不应直接删除锁文件，否则两个进程会同时进入临界区。',
+            '',
+            '假设：锁等待应识别瞬时竞争，只对超过阈值的陈旧锁做回收。',
+            '',
+            '证据：回放日志里 3 次双进程进入都发生在 unlink 与 open 之间。',
+            '',
+            '决策：改为 rename 原子替换锁文件，并在等待循环里重试。',
+            '',
+            '结论：重试上限设为 5 次，超过后才判定锁损坏。',
+        ].join('\n'),
+    });
+    await emit({ type: 'turn.end', turn: 1 });
+
+    const nodes = [...store.state.nodes.values()];
+    const goal = nodes.find((node) => node.kind === 'goal');
+    assert.equal(goal.title, label);
+    assert.ok(goal.tags.includes('goal:subagent'));
+    assert.ok(!/你是/iu.test(goal.title));
+    const topic = nodes.find((node) => node.kind === 'topic');
+    assert.ok(topic, '应自动建一个候选主题');
+    assert.equal(topic.title, label);
+});
+
+test('subagent descriptor 晚到：已有角色提示 goal 时用 label 修正标题', async (t) => {
+    const { store, extractor } = setup(t);
+    const emit = (event) => extractor.handle({ sessionId: SESSION, ...event });
+    await emit({ type: 'turn.start', turn: 1 });
+    await emit({ type: 'user.message', turn: 1, sourceKind: 'user', text: '你是一名研究员，请调查缓存命中率下降。' });
+    let goal = [...store.state.nodes.values()].find((node) => node.kind === 'goal');
+    assert.match(goal.title, /你是一名研究员/u);
+
+    await emit({ type: 'session.subagent', label: '排查缓存命中率下降' });
+    goal = store.state.nodes.get(goal.id);
+    assert.equal(goal.title, '排查缓存命中率下降');
+    assert.ok(goal.tags.includes('goal:subagent'));
+});
+
 test('topic 意图漂移：旧主题有容量但与新请求无关时，另起主题而不是继续塞旧仓', async (t) => {
     const { store, extractor } = setup(t);
     const emit = (event) => extractor.handle({ sessionId: SESSION, ...event });
@@ -1229,7 +1279,85 @@ test('topic 平衡：已完成/满仓主题不再接收新想法，轮末自动�
     const direct = nodes.filter((node) => node.parentId === step.id
         && ['question', 'hypothesis', 'decision', 'evidence'].includes(node.kind));
     assert.equal(direct.length, 0, '轮末想法应迁到新主题/叶根，不留在 step 下');
+    assert.equal(store.state.sessions.get(SESSION).activeNodeId, fresh.id, '轮末焦点落在当前主题，不停在 step');
 });
+
+test('goal 复用：新会话首条实质消息相似时挂回旧目标，而不是新增根', async (t) => {
+    const { store, extractor } = setupWithConfig(t, { goalMode: 'similar', goalReuseThreshold: 0.42 });
+    const text = '排查缓存命中率下降：缓存键格式变化导致旧键失效';
+    await extractor.handle({ type: 'user.message', sessionId: 's1', turn: 1, text });
+    await extractor.handle({ type: 'turn.start', sessionId: 's1', turn: 1 });
+    await extractor.handle({ type: 'user.message', sessionId: 's2', turn: 1, text });
+    await extractor.handle({ type: 'turn.start', sessionId: 's2', turn: 1 });
+
+    const goals = [...store.state.nodes.values()].filter((node) => node.kind === 'goal');
+    assert.equal(goals.length, 1, '相似研究不应裂成两个 goal');
+    assert.equal(store.state.sessions.get('s2').goalId, goals[0].id);
+    const steps = [...store.state.nodes.values()].filter((node) => node.kind === 'step');
+    assert.equal(steps.length, 2);
+    assert.ok(steps.every((step) => step.parentId === goals[0].id), '两个会话的 step 都应挂到复用的目标下');
+  });
+
+test('goal 复用：短接续语（继续）不误合并到旧目标', async (t) => {
+    const { store, extractor } = setupWithConfig(t, { goalMode: 'similar' });
+    await extractor.handle({ type: 'user.message', sessionId: 's1', turn: 1, text: '排查缓存命中率下降：缓存键格式变化导致旧键失效' });
+    await extractor.handle({ type: 'user.message', sessionId: 's2', turn: 1, text: '继续' });
+    const goals = [...store.state.nodes.values()].filter((node) => node.kind === 'goal');
+    assert.equal(goals.length, 2, '「继续」不足以判断是同一研究，应保留独立目标');
+  });
+
+test('goal 复用：子代理角色提示不互相合并', async (t) => {
+    const { store, extractor } = setupWithConfig(t, { goalMode: 'similar' });
+    await extractor.handle({ type: 'user.message', sessionId: 's1', turn: 1, text: '你是 code-auditor，只读审查 src/core/extract.js 的提取器缺陷。' });
+    await extractor.handle({ type: 'user.message', sessionId: 's2', turn: 1, text: '你是 status-auditor，只读审查节点状态与 closeReason 的映射。' });
+    const goals = [...store.state.nodes.values()].filter((node) => node.kind === 'goal');
+    assert.equal(goals.length, 2, '不同角色的子代理任务不应共用一个目标');
+  });
+
+test('goal 复用：goalMode=session 保持每会话一个目标', async (t) => {
+    const { store, extractor } = setupWithConfig(t, { goalMode: 'session' });
+    const text = '排查缓存命中率下降：缓存键格式变化导致旧键失效';
+    await extractor.handle({ type: 'user.message', sessionId: 's1', turn: 1, text });
+    await extractor.handle({ type: 'user.message', sessionId: 's2', turn: 1, text });
+    const goals = [...store.state.nodes.values()].filter((node) => node.kind === 'goal');
+    assert.equal(goals.length, 2);
+  });
+
+test('跨会话连边：复用目标后，后一会话的证据接到前一会话的假设', async (t) => {
+    const { store, extractor } = setupWithConfig(t, {
+        goalMode: 'similar',
+        goalReuseThreshold: 0.42,
+        maxThreadLinks: 3,
+        autoSeedTopic: false,
+    });
+    const text = '排查缓存命中率下降：缓存键格式变化导致旧键失效';
+    await extractor.handle({ type: 'user.message', sessionId: 's1', turn: 1, text });
+    await extractor.handle({ type: 'turn.start', sessionId: 's1', turn: 1 });
+    await extractor.handle({
+        type: 'assistant.reasoning', sessionId: 's1', turn: 1,
+        text: '假设：缓存键格式变化导致命中率下降。',
+    });
+    await extractor.handle({ type: 'turn.end', sessionId: 's1', turn: 1 });
+
+    await extractor.handle({ type: 'user.message', sessionId: 's2', turn: 1, text });
+    await extractor.handle({ type: 'turn.start', sessionId: 's2', turn: 1 });
+    await extractor.handle({
+        type: 'assistant.reasoning', sessionId: 's2', turn: 1,
+        text: '证据：缓存键格式变化确实导致命中率下降。',
+    });
+    await extractor.handle({ type: 'turn.end', sessionId: 's2', turn: 1 });
+
+    const nodes = [...store.state.nodes.values()];
+    const goal = nodes.find((node) => node.kind === 'goal');
+    const hypothesis = nodes.find((node) => node.kind === 'hypothesis');
+    const evidence = nodes.find((node) => node.kind === 'evidence');
+    assert.ok(goal && hypothesis && evidence);
+    const supports = store.state.edges.find((edge) => edge.kind === 'supports'
+        && edge.from === evidence.id && edge.to === hypothesis.id);
+    assert.ok(supports, '跨会话证据应接到同一目标下的假设：'
+        + store.state.edges.map((edge) => `${edge.kind} ${edge.from}->${edge.to}`).join(', '));
+    assert.match(supports.note, /跨会话/);
+  });
 
 test('topic 平衡：已有主题全部满仓时，单条想法也会另起候选主题（回归）', async (t) => {
     const { store, extractor } = setupWithConfig(t, { maxOpenLeavesPerTopic: 1 });
